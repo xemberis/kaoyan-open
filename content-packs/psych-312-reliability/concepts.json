@@ -1,0 +1,257 @@
+[
+  {
+    "concept_id": "rel.ctt_model",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 1 节 · 经典测量理论与误差",
+    "title": "真分数模型与随机/系统误差区分",
+    "importance_level": "core",
+    "importance_weight": 1.0,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite", "stage5_sprint"],
+    "family_ids": ["fam.rel.ctt"],
+    "quick_card": {
+      "summary_3min": "经典测量理论（CTT）将实得分数分解为真分数与测量误差（X = T + E），其三条基本假设（E(E)=0、r(T,E)=0、r(E1,E2)=0）决定了实得方差等于真分数方差与随机误差方差之和。随机误差同时降低信度与效度，系统误差不降低信度但破坏效度。",
+      "formulas": [
+        "X = T + E",
+        "S_X^2 = S_T^2 + S_E^2（在 r(T,E)=0 假设下）"
+      ],
+      "conditions": [
+        "随机误差期望为零：E(E) = 0",
+        "真分数与随机误差相互独立：r(T, E) = 0",
+        "两次测量的随机误差相互独立：r(E_1, E_2) = 0"
+      ],
+      "boundaries": [
+        "系统误差会稳定地混入真分数 T 中，因此不降低信度，但必然损害效度。",
+        "默认反应倾向（一味赞同）引入系统偏差，主要破坏效度而非必然降低内部一致性信度。"
+      ],
+      "common_confusions": [
+        "误把系统误差当成降低信度的主要来源。",
+        "漏写真分数与误差独立、误差间独立等核心前提假设。"
+      ],
+      "counter_example": "一台永远多称 2 公斤的体重秤每次读数高度一致（信度极高），但测量结果存在系统偏差（效度受损）。",
+      "evidence_locator": "psych-312-reliability §1.1 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.definition_variance",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 2 节 · 信度的操作定义与方差解释",
+    "title": "信度的统计学定义与系数解释边界",
+    "importance_level": "core",
+    "importance_weight": 1.0,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite", "stage5_sprint"],
+    "family_ids": ["fam.rel.def"],
+    "quick_card": {
+      "summary_3min": "信度是测量结果的一致性或稳定性程度；在统计学上等于真分数方差与实得分数方差之比，也等于平行测验实得分数之间的相关系数。高信度是高效度的必要非充分条件。",
+      "formulas": [
+        "r_xx = S_T^2 / S_X^2 = 1 - S_E^2 / S_X^2",
+        "r_xx = r(X_1, X_2)（平行测验相关）"
+      ],
+      "conditions": [
+        "信度是针对特定测验分数在特定受测群体上的属性，而非测验本身固定不变的常数。",
+        "系数取值范围通常在 0 到 1 之间，越高表示随机误差占比越小。"
+      ],
+      "boundaries": [
+        "信度系数直接表示真分数方差占总方差的比例，无需再平方（与普通相关系数决定系数 r^2 区分）。",
+        "高信度不能保证高效度，但低信度必然限制效度上限（r_xy <= sqrt(r_xx)）。"
+      ],
+      "common_confusions": [
+        "把 r_xx = 0.80 误解释为“真分数解释了 64% 的变异”（正确应为 80%）。",
+        "脱离样本群体空谈某量表的绝对信度。"
+      ],
+      "counter_example": "某测验在全年级样本中 r_xx = 0.85，但在分数高度集中的实验班中信度可能骤降至 0.55。",
+      "evidence_locator": "psych-312-reliability §1.2 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.retest",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 3 节 · 重测信度",
+    "title": "重测信度、个体配对与时间间隔边界",
+    "importance_level": "core",
+    "importance_weight": 1.0,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite", "stage5_sprint"],
+    "family_ids": ["fam.rel.retest"],
+    "quick_card": {
+      "summary_3min": "重测信度（稳定性系数）指用同一份测量工具，间隔一段合理时间对同一批被试施测两次，按个体一一配对计算两次得分的积差相关系数，用来估计跨时间的随机误差。",
+      "formulas": [
+        "r_tt = r(X_1, X_2)（同一批被试按个体配对的两轮分数积差相关）"
+      ],
+      "conditions": [
+        "两次施测使用完全相同的测量工具。",
+        "两次施测对象为同一批被试，且按学号或编号一一配对。",
+        "两次施测时间间隔内所测特质保持相对稳定，无强烈系统干预。"
+      ],
+      "boundaries": [
+        "高相关只说明个体在群体中的相对位置稳定，不能推出每人两次绝对分数不变。",
+        "间隔过短易受记忆与练习效应影响（高估信度）；间隔过长易混入成熟或真实变化（低估信度）。"
+      ],
+      "common_confusions": [
+        "仅比较两次全班平均分是否接近，而未按个体配对算相关。",
+        "只写“时间间隔要适当”，未说明过短与过长各自造成的偏差方向与机制。"
+      ],
+      "counter_example": "全班每人第二次均统一多得 8 分，均值上升但个体排序不变，重测相关仍为 1.0。",
+      "evidence_locator": "psych-312-reliability §1.3 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.parallel_forms",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 4 节 · 复本信度",
+    "title": "复本信度与同时/间隔施测误差来源",
+    "importance_level": "standard",
+    "importance_weight": 0.6,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite"],
+    "family_ids": ["fam.rel.parallel"],
+    "quick_card": {
+      "summary_3min": "复本信度用两份等值平行测验（A、B 卷）对同一批被试施测后计算个体配对相关。同时连续施测得等值性系数（控内容取样误差），间隔施测得稳定性与等值性系数（兼控内容取样与时间误差）。",
+      "formulas": [
+        "r_ab = r(X_A, X_B)（平行复本 A、B 卷配对相关）"
+      ],
+      "conditions": [
+        "两份复本在题数、内容覆盖、难度、区分度、指导语、均值与方差上严格等值。",
+        "施测顺序需做平衡（如一半先 A 后 B、一半先 B 后 A）以控练习与疲劳效应。"
+      ],
+      "boundaries": [
+        "同时施测只反映内容取样误差，不包含跨时间随机波动。",
+        "间隔施测的复本信度是最严格的信度估计，但构造严格平行复本成本极高。"
+      ],
+      "common_confusions": [
+        "混淆同时复本（等值性系数）与间隔复本（稳定性与等值性系数）所涵盖的误差源。",
+        "忽视复本不等值会导致低估真实信度。"
+      ],
+      "counter_example": "A 卷偏记忆题而 B 卷偏计算题，相关偏低反映的是两卷不平行而非单纯测验不稳定。",
+      "evidence_locator": "psych-312-reliability §1.4 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.split_half",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 5 节 · 分半信度",
+    "title": "分半信度与斯皮尔曼—布朗校正公式",
+    "importance_level": "core",
+    "importance_weight": 1.0,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite", "stage5_sprint"],
+    "family_ids": ["fam.rel.splithalf"],
+    "quick_card": {
+      "summary_3min": "分半信度将单次施测的测验分成等值两半（常用奇偶分半），先算两半得分相关 r_hh，再用斯皮尔曼—布朗公式校正为全卷信度。适用于难度测验，不适用于速度测验。",
+      "formulas": [
+        "r_xx = 2 * r_hh / (1 + r_hh)（两半方差相等时）",
+        "r_xx = 2 * (1 - (S_a^2 + S_b^2) / S_X^2)（卢伦/弗拉纳根不等方差校正）"
+      ],
+      "conditions": [
+        "两半测验须尽量满足等值（如按题号奇偶分半，而非前后硬切）。",
+        "使用斯皮尔曼—布朗公式要求两半方差基本相等。"
+      ],
+      "boundaries": [
+        "速度测验绝不能用分半信度，因为未做完题在两半同为 0 会人为虚假抬高相关。",
+        "不同分半方式会得到不同估计值，且仅衡量单次内部一致性，不含时间误差。"
+      ],
+      "common_confusions": [
+        "忘记用斯皮尔曼—布朗公式校正，直接拿半卷相关当全卷信度。",
+        "在速度测验上误用奇偶分半。"
+      ],
+      "counter_example": "一道 100 题限时 5 分钟的划消速度测验，多数人做到第 60 题停止，后 40 题奇偶均为 0 分，分半相关会虚假逼近 0.99。",
+      "evidence_locator": "psych-312-reliability §1.5 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.internal_consistency",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 6 节 · 同质性信度",
+    "title": "同质性信度（Cronbach α / KR-20）与无权重自核",
+    "importance_level": "extension",
+    "importance_weight": 0.2,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage2_notes", "stage3_practice", "stage4_recite"],
+    "family_ids": ["fam.rel.alpha"],
+    "quick_card": {
+      "summary_3min": "同质性信度衡量测验内部所有题目测量同一心理构念的一致程度。二分计分（0/1）用库德—理查森公式 KR-20，多级计分（如李克特量表）用克伦巴赫 α 系数。它等于所有可能分半信度的平均值，但不包含跨时间误差。",
+      "formulas": [
+        "alpha = [k / (k - 1)] * [1 - (sum S_i^2) / S_X^2]",
+        "KR-20 = [k / (k - 1)] * [1 - (sum p_i q_i) / S_X^2]"
+      ],
+      "conditions": [
+        "要求测验具有单维同质性，且仅适用于难度测验（不适用于速度测验）。",
+        "KR-20 限 0/1 二分计分；KR-21 额外要求所有题目难度相等。"
+      ],
+      "boundaries": [
+        "高 α 仅说明题目内部同质，既不能证明测验单维性本身，也不能替代重测证明跨时间稳定。",
+        "α 过高（如 >0.95）可能提示题目措辞高度重复冗余，反而缩窄内容覆盖。"
+      ],
+      "common_confusions": [
+        "把单次高 α 直接当成跨月时间稳定性的充分证据。",
+        "混淆 KR-20 与 KR-21 的适用前提（是否要求各题难度相等）。"
+      ],
+      "counter_example": "一份包含 50 道几乎同义改写的焦虑题目，Cronbach α 可达 0.96，但既存在冗余也未验证两周后是否稳定。",
+      "evidence_locator": "psych-312-reliability §1.6 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.inter_rater",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 7 节 · 评分者信度",
+    "title": "评分者信度与肯德尔和谐系数 W",
+    "importance_level": "standard",
+    "importance_weight": 0.6,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage2_notes", "stage3_practice", "stage4_recite"],
+    "family_ids": ["fam.rel.rater"],
+    "quick_card": {
+      "summary_3min": "评分者信度用于衡量主观题、投射测验或行为观察中不同评分者独立打分的一致程度。两名评分者常用皮尔逊相关或斯皮尔曼等级相关，三名及以上评分者常用肯德尔和谐系数 W 或组内相关系数（ICC）。",
+      "formulas": [
+        "W = 12 * sum(R_i - R_bar)^2 / [K^2 * N * (N^2 - 1)]（无相同等级时）"
+      ],
+      "conditions": [
+        "评分者须在相互隔离、不可见彼此评分的情况下独立阅卷。",
+        "需抽取足够数量且覆盖各水平梯度的代表性答卷样本。"
+      ],
+      "boundaries": [
+        "等级相关高仅说明评分者排序一致，若甲老师普遍比乙老师多给 10 分，仍存在评分者间系统宽严差异。",
+        "提高评分者信度的关键是结构化逐点量规、正反例锚定与正式阅卷前校准试评。"
+      ],
+      "common_confusions": [
+        "三名以上评分者仍错误套用双人积差相关。",
+        "把评分者间排序一致误认为绝对给分完全相同。"
+      ],
+      "counter_example": "甲乙两位阅卷人对 20 份作文排序完全一致（r=1.0），但甲打分在 70–90 分、乙打分在 55–75 分，绝对分仍相差 15 分。",
+      "evidence_locator": "psych-312-reliability §1.7 原创测量学精讲"
+    }
+  },
+  {
+    "concept_id": "rel.sem_and_factors",
+    "pack_id": "psych-312-reliability",
+    "chapter": "第 8 节 · 测量标准误与影响因素",
+    "title": "测量标准误 SEM、影响因素与提高信度方法",
+    "importance_level": "core",
+    "importance_weight": 1.0,
+    "disputed_or_missing": false,
+    "stage_tags": ["stage1_reading", "stage2_notes", "stage3_practice", "stage4_recite", "stage5_sprint"],
+    "family_ids": ["fam.rel.sem"],
+    "quick_card": {
+      "summary_3min": "测量标准误（SEM）衡量个体实得分数围绕真分数波动的绝对误差大小，受测验标准差与信度共同决定。影响信度的因素包括样本异质性、测验长度、题目难度分布与施测评分标准化。",
+      "formulas": [
+        "SE = S_X * sqrt(1 - r_xx)",
+        "r_kk = k * r_xx / [1 + (k - 1) * r_xx]（斯皮尔曼—布朗增题公式）"
+      ],
+      "conditions": [
+        "增加测验长度提高信度的前提是新增题目与原测验同质（测同一构念且质量相当）。",
+        "测量标准误用于构建个体真分数的置信区间，解释单次得分波动范围。"
+      ],
+      "boundaries": [
+        "被试团体越异质（S_X 越大），信度系数越高；样本同质（范围受限）会压低信度，但 SE 相对稳定。",
+        "测验过难或过易（天花板/地板效应）压缩得分变异，会显著拉低信度；一般难度控制在 0.50 左右最佳。"
+      ],
+      "common_confusions": [
+        "误以为只要盲目加题（哪怕加无关题或劣质题）就一定能提高信度。",
+        "把团体同质性提高误说成会提高信度系数（实际恰恰相反）。"
+      ],
+      "counter_example": "将一份 20 题数学测验盲目追加 20 道美术常识题，虽然长度翻倍，但破坏了同质性，内部一致性信度反而下降。",
+      "evidence_locator": "psych-312-reliability §1.8 原创测量学精讲"
+    }
+  }
+]

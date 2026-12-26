@@ -1,0 +1,157 @@
+@layer tokens {
+/* ==========================================================================
+   心理学考研开源版 · 视觉系统 v2
+   温润克制 · 学术编辑感；桌面精密密度，触屏 / 窄屏自动放宽到 44px。
+   纯本地样式，不加载任何外部字体或 CDN 资源。
+   ========================================================================== */
+
+:root {
+  color-scheme: light;
+
+  /* 宣纸工作面、暖米色边栏与靛青操作色 */
+  --canvas: #f7f6f2;
+  --rail: #f0eee7;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --sunken: #efede7;
+  --surface-overlay: rgba(255, 255, 255, 0.88);
+  --feature-surface: #243654;
+  --hover: rgba(53, 46, 32, 0.045);
+  --press: rgba(53, 46, 32, 0.08);
+  --line: #dfdcd2;
+  --line-subtle: #ece9e0;
+  --line-strong: #cdc8bc;
+
+  /* 文字层级（全底 ≥ 4.94:1 对比度） */
+  --ink: #252a35;
+  --ink-2: #424651;
+  --ink-3: #565a65;
+  --ink-inverse: #ffffff;
+
+  /* 品牌与语义色 */
+  --primary: #2f4a8a;
+  --primary-hover: #22386b;
+  --primary-soft: #eaf0fb;
+  --primary-line: #c4d3f2;
+  --primary-ink: #22386b;
+  --accent-solid: #2f4a8a;
+  --accent-fill: #2f4a8a;
+  --success: #35684f;
+  --success-soft: #eaf3eb;
+  --success-line: #bfe8d7;
+  --warn: #845923;
+  --warn-soft: #fdf6e3;
+  --warn-line: #efdcae;
+  --danger: #a13f4d;
+  --danger-soft: #fdeef1;
+  --danger-line: #f6cbd5;
+  --info: #356582;
+  --info-soft: #e8f4fb;
+  --info-line: #c1e0f2;
+
+  /* 图表系列色 */
+  --chart-1: var(--primary);
+  --chart-2: var(--info);
+  --chart-3: var(--warn);
+  --chart-4: var(--danger);
+  --chart-5: var(--ink-3);
+
+  --hero-from: #243654;
+  --hero-to: #1a2842;
+
+  --shadow-xs: 0 1px 1px rgb(53 46 32 / 0.035);
+  --shadow-sm: 0 1px 2px rgb(53 46 32 / 0.045), 0 4px 14px -6px rgb(53 46 32 / 0.09);
+  --shadow-md: 0 3px 8px -3px rgb(53 46 32 / 0.09), 0 14px 32px -10px rgb(53 46 32 / 0.14);
+  --shadow-lg: 0 24px 60px -20px rgb(22 28 48 / 0.28), 0 2px 8px rgb(22 28 48 / 0.08);
+
+  --ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur: 180ms;
+
+  --radius-sm: 6px;
+  --radius: 8px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+
+  --rail-w: 228px;
+  --rail-w-collapsed: 60px;
+
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB",
+    "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --font-serif: "Songti SC", "Noto Serif CJK SC", "Source Han Serif SC", "SimSun", serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "SF Mono", Consolas, "Liberation Mono", monospace;
+}
+
+/* 控件尺寸：桌面精密 32–36px，主 CTA 38–40px */
+:root {
+  --ctl-h: 34px;
+  --ctl-h-sm: 30px;
+  --ctl-h-lg: 40px;
+  --ctl-font: 13.5px;
+}
+
+/* 触屏设备或窄屏：主交互控件统一放宽到 44px */
+@media (pointer: coarse), (max-width: 768px) {
+  :root {
+    --ctl-h: 44px;
+    --ctl-h-sm: 44px;
+    --ctl-h-lg: 44px;
+    --ctl-font: 14.5px;
+  }
+}
+
+.dark {
+  color-scheme: dark;
+  /* 石墨蓝黑分层：靠亮度差区分层次，避免高饱和电子描边感 */
+  --canvas: #0f141e;
+  --rail: #121925;
+  --surface: #161d2b;
+  --surface-raised: #1e2738;
+  --sunken: #1a2232;
+  --surface-overlay: rgba(17, 26, 44, 0.9);
+  --feature-surface: #223149;
+  --hover: rgba(255, 255, 255, 0.055);
+  --press: rgba(255, 255, 255, 0.09);
+  --line: #303b4f;
+  --line-subtle: #263044;
+  --line-strong: #44546c;
+
+  --ink: #e8edf7;
+  --ink-2: #b9c4d8;
+  --ink-3: #a0aec4;
+
+  --primary: #93b0f5;
+  --primary-hover: #c2d3f6;
+  --primary-soft: #202c42;
+  --primary-line: #394a67;
+  --primary-ink: #c2d3f6;
+  --accent-solid: #2f4a8a;
+  --accent-fill: #516ba0;
+  --success: #8fc9a6;
+  --success-soft: #0e2a22;
+  --success-line: #1f5443;
+  --warn: #e5bd7b;
+  --warn-soft: #2b2211;
+  --warn-line: #5b4a1d;
+  --danger: #eda5aa;
+  --danger-soft: #2c1119;
+  --danger-line: #5c2733;
+  --info: #9bcbe0;
+  --info-soft: #0d2537;
+  --info-line: #1f4a66;
+
+  --chart-1: var(--primary);
+  --chart-2: var(--info);
+  --chart-3: var(--warn);
+  --chart-4: var(--danger);
+  --chart-5: var(--ink-3);
+
+  --hero-from: #223149;
+  --hero-to: #162236;
+
+  --shadow-sm: 0 1px 3px rgb(0 0 0 / 0.22), 0 6px 20px -10px rgb(0 0 0 / 0.3);
+  --shadow-md: 0 4px 16px -4px rgb(0 0 0 / 0.38), 0 1px 3px rgb(0 0 0 / 0.28);
+  --shadow-lg: 0 22px 52px rgb(0 0 0 / 0.42), 0 2px 8px rgb(0 0 0 / 0.32);
+}
+
+
+}

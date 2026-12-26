@@ -1,0 +1,11 @@
+{
+  "name": "@kaoyan-open/web",
+  "version": "0.1.1",
+  "private": true,
+  "scripts": {
+    "dev": "node ../../scripts/run-next.mjs dev",
+    "build": "node ../../scripts/run-next.mjs build",
+    "start": "node ../../scripts/run-next.mjs start",
+    "typecheck": "tsc --noEmit"
+  }
+}

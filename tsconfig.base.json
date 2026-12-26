@@ -1,0 +1,33 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "strict": true,
+    "noEmit": true,
+    "esModuleInterop": true,
+    "module": "esnext",
+    "moduleResolution": "bundler",
+    "resolveJsonModule": true,
+    "isolatedModules": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "paths": {
+      "@kaoyan-open/kernel-schema": ["packages/kernel-schema/src/index.ts"],
+      "@kaoyan-open/scheduler-engine": ["packages/scheduler-engine/src/index.ts"],
+      "@kaoyan-open/print-qr": ["packages/print-qr/src/index.ts"],
+      "@kaoyan-open/byok-client": ["packages/byok-client/src/index.ts"],
+      "@kaoyan-open/app-core": ["packages/app-core/src/index.ts"]
+    }
+  },
+  "include": [
+    "packages/*/src/**/*.ts",
+    "tests/**/*.ts",
+    "scripts/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "apps/web/.next",
+    "data-local",
+    "tmp-test"
+  ]
+}

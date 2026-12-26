@@ -1,0 +1,1053 @@
+"use client";
+
+import Link from "next/link";
+import { useState } from "react";
+import {
+  Callout,
+  Disclosure,
+  EmptyState,
+  PageHeader,
+  Segmented,
+  Tag,
+  Toast,
+  useToast,
+} from "@/components/ui/Primitives";
+import { WorkspaceTabs } from "@/components/ui/WorkspaceTabs";
+import {
+  IconArrowRight,
+  IconCheck,
+  IconCompass,
+  IconNotebook,
+  IconPrinter,
+  IconTrash,
+} from "@/components/ui/Icons";
+import { InlineMathText } from "@/components/MathFormula";
+
+interface ExtractedConcept {
+  id: string;
+  title: string;
+  excerpt: string;
+  charCount: number;
+  hasFormula: boolean;
+  formulas: string[];
+  suggestedSelected: boolean;
+}
+
+interface GeneratedStandardizedNote {
+  concept_title: string;
+  summary_3min: string;
+  formulas: string[];
+  conditions: string[];
+  boundaries: string[];
+  common_confusions: string[];
+  counter_example: string;
+  source_quote: string;
+}
+
+interface GeneratedSubjectiveExercise {
+  concept_title: string;
+  stem: string;
+  reference_answer: string;
+  outline_hints: string[];
+  rubric_points: Array<{
+    title: string;
+    rule_text: string;
+    weight: number | null;
+    accept_examples: string[];
+    reject_examples: string[];
+    remediation_text: string;
+  }>;
+  retest_variant?: { stem: string; reference_answer: string } | null;
+}
+
+interface GeneratedObjectiveExercise {
+  concept_title: string;
+  stem: string;
+  options: string[];
+  correct_option: string;
+  reference_answer: string;
+}
+
+interface DraftResult {
+  standardized_notes: GeneratedStandardizedNote[];
+  subjective_exercises: GeneratedSubjectiveExercise[];
+  objective_exercises: GeneratedObjectiveExercise[];
+  coverage: {
+    covered_concepts: string[];
+    uncovered_concepts: string[];
+    conflicts_or_gaps: string[];
+  };
+  degraded_plain_text: boolean;
+  source_label: string;
+}
+
+interface SavedSet {
+  concept_id: string;
+  title: string;
+  chapter: string;
+  summary_3min: string;
+  subjective_questions: Array<{ question_id: string; stem: string }>;
+  objective_questions: Array<{ question_id: string; stem: string }>;
+}
+
+interface UserNoteItem {
+  note_id: string;
+  title: string;
+  content: string;
+  updated_at: number;
+}
+
+interface StudioData {
+  scopeLabel: string;
+  defaultBookEdition: string;
+  byokEnabled: boolean;
+  aiReady: boolean;
+  provider: string;
+  model: string;
+  isLocalLoopback: boolean;
+  savedSets: SavedSet[];
+  userNotes?: UserNoteItem[];
+}
+
+const SAMPLE_PSYCH_NOTE = `# 效度与信度的关系
+信度是效度的必要非充分条件。随机误差同时降低信度与效度；系统误差稳定混入真分数，不降低信度，但会严重损害效度。
+效度系数的理论上限受公式 $r_{xy} \\le \\sqrt{r_{xx}}$ 限制。常见误区是认为高信度测验一定具有高效度（反例：一把每次固定多称 2 公斤的秤信度极高，但效度很低）。
+
+# 内容效度与构想效度区分
+内容效度考察测验题目对目标内容领域的代表性，主要依靠双向细目表与专家评定法检验，常用于成就测验，不适用于智力测验。
+构想效度（结构效度）考察测验能否测到理论上的心理特质，需通过多质多法矩阵（MTMM）、因素分析及相容/区分效度综合验证。
+
+# 影响效度的关键因素
+测验本身构成（题目难度、长度、指导语）、施测过程干扰、样本异质性（同质样本会低估效度系数）以及效标本身的污染与缺失都会影响效度估计。`;
+
+export function NoteStudioClient({
+  initialData,
+  initialNoteId = null,
+}: {
+  initialData: StudioData;
+  initialNoteId?: string | null;
+}) {
+  const prefillNote = initialNoteId
+    ? (initialData.userNotes ?? []).find((n) => n.note_id === initialNoteId) ?? null
+    : null;
+  const [studio, setStudio] = useState<StudioData>(initialData);
+  const [rawText, setRawText] = useState(() =>
+    prefillNote ? `# ${prefillNote.title}\n${prefillNote.content}` : "",
+  );
+  const [fileName, setFileName] = useState(() => prefillNote?.title ?? "");
+  const [chapterLabel, setChapterLabel] = useState(() =>
+    prefillNote ? prefillNote.title.slice(0, 32) : "我的笔记专题",
+  );
+  const [bookEdition, setBookEdition] = useState(initialData.defaultBookEdition);
+  const [dragOver, setDragOver] = useState(false);
+
+  // Step 2: extracted concepts & config
+  const [extracted, setExtracted] = useState<ExtractedConcept[]>([]);
+  const [selectedTitles, setSelectedTitles] = useState<string[]>([]);
+  const [questionCount, setQuestionCount] = useState<number>(4);
+  const [includeSubjective, setIncludeSubjective] = useState(true);
+  const [includeObjective, setIncludeObjective] = useState(true);
+  const [promptText, setPromptText] = useState("");
+  const [costLabel, setCostLabel] = useState("");
+  const [userConfirmed, setUserConfirmed] = useState(false);
+
+  // Web AI paste-back import
+  const [showPasteImport, setShowPasteImport] = useState(false);
+  const [aiRawOutput, setAiRawOutput] = useState("");
+
+  // Step 3: preview & save
+  const [draft, setDraft] = useState<DraftResult | null>(null);
+  const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
+  const [editingSubjIdx, setEditingSubjIdx] = useState<number | null>(null);
+  const [savedQids, setSavedQids] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const toast = useToast();
+
+  function triggerMarkdownDownload(filename: string, content: string) {
+    const blob = new Blob([content], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportDraftMarkdown() {
+    if (!draft) return;
+    const lines: string[] = [
+      `# ${chapterLabel || "心理学考研标准化笔记"}`,
+      "",
+      `> 适用范围：${studio.scopeLabel} · 参考版本：${bookEdition}`,
+      "",
+      "## 一、3 分钟速查标准化笔记",
+      "",
+    ];
+    for (const n of draft.standardized_notes) {
+      lines.push(`### ${n.concept_title}`, "", n.summary_3min, "");
+      if (n.conditions.length > 0) lines.push(`- **成立条件**：${n.conditions.join("；")}`);
+      if (n.boundaries.length > 0) lines.push(`- **边界与易混点**：${n.boundaries.join("；")}`);
+      if (n.counter_example) lines.push(`- **典型反例**：${n.counter_example}`);
+      lines.push("");
+    }
+    if (draft.subjective_exercises.length > 0) {
+      lines.push("## 二、配套闭卷主观题", "");
+      draft.subjective_exercises.forEach((q, i) => {
+        lines.push(`### 主观题 ${i + 1}（${q.concept_title}）`, "", q.stem, "");
+        lines.push(`**参考答案**：${q.reference_answer}`, "");
+        if (q.rubric_points.length > 0) {
+          lines.push("**采分点**：");
+          q.rubric_points.forEach((r) => lines.push(`- ${r.title}：${r.rule_text}`));
+          lines.push("");
+        }
+      });
+    }
+    if (draft.objective_exercises.length > 0) {
+      lines.push("## 三、配套客观选择题", "");
+      draft.objective_exercises.forEach((q, i) => {
+        lines.push(`${i + 1}. ${q.stem}`);
+        q.options.forEach((opt) => lines.push(`   - ${opt}`));
+        lines.push(`   - **参考答案**：${q.correct_option}（${q.reference_answer}）`, "");
+      });
+    }
+    const safeName = (chapterLabel || "standardized-notes").replace(/[\\/:*?"<>|]/g, "_");
+    triggerMarkdownDownload(`${safeName}.md`, lines.join("\n"));
+    toast.show("已下载标准化笔记与配套习题（.md）");
+  }
+
+  function exportSavedSetMarkdown(s: SavedSet) {
+    const lines = [
+      `# ${s.title}`,
+      "",
+      `> 专题：${s.chapter}`,
+      "",
+      "## 3 分钟速查摘要",
+      "",
+      s.summary_3min,
+      "",
+      "## 配套练习题",
+      "",
+      ...s.subjective_questions.map((q, i) => `- **主观题 ${i + 1}**：${q.stem}`),
+      ...s.objective_questions.map((q, i) => `- **客观题 ${i + 1}**：${q.stem}`),
+      "",
+    ];
+    const safeName = s.title.replace(/[\\/:*?"<>|]/g, "_");
+    triggerMarkdownDownload(`${safeName}.md`, lines.join("\n"));
+    toast.show(`已导出「${s.title}」(.md)`);
+  }
+
+  function updateDraftNoteSummary(idx: number, summary: string) {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextNotes = prev.standardized_notes.map((item, i) =>
+        i === idx ? { ...item, summary_3min: summary } : item,
+      );
+      return { ...prev, standardized_notes: nextNotes };
+    });
+  }
+
+  function updateDraftSubj(idx: number, patch: Partial<GeneratedSubjectiveExercise>) {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const nextSubj = prev.subjective_exercises.map((item, i) =>
+        i === idx ? { ...item, ...patch } : item,
+      );
+      return { ...prev, subjective_exercises: nextSubj };
+    });
+  }
+
+  async function postGenerate(payload: Record<string, unknown>) {
+    setBusy(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch("/api/notes/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.error || "处理失败，请检查输入后重试");
+        return null;
+      }
+      return data;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleFileUpload(file: File | null) {
+    if (!file) return;
+    if (file.size > 512 * 1024) {
+      setErrorMsg("单个文本笔记文件请控制在 500KB 以内，建议按章拆分导入。");
+      return;
+    }
+    const text = await file.text();
+    setFileName(file.name);
+    setChapterLabel(file.name.replace(/\.(md|txt|markdown)$/i, "").slice(0, 32) || "我的笔记专题");
+    setRawText(text);
+    setDraft(null);
+    setSavedQids([]);
+    toast.show(`已读取「${file.name}」，点击「识别概念并预览」进入下一步`);
+  }
+
+  async function runExtract(overrideText?: string, overrideName?: string) {
+    const textToUse = (overrideText ?? rawText).trim();
+    if (!textToUse) {
+      setErrorMsg("请先上传本地笔记文件（.md / .txt）或粘贴一段心理学笔记。");
+      return;
+    }
+    const data = await postGenerate({
+      action: "extract",
+      rawText: textToUse,
+      fileName: overrideName ?? fileName,
+      bookEdition,
+      questionCount,
+      includeSubjective,
+      includeObjective,
+    });
+    if (!data?.ok) return;
+    const list = (data.extracted ?? []) as ExtractedConcept[];
+    setExtracted(list);
+    setSelectedTitles(list.filter((c) => c.suggestedSelected).map((c) => c.title));
+    setPromptText(data.promptText ?? "");
+    setCostLabel(data.estimate?.estimatedCostLabel ?? "");
+    setDraft(null);
+    setSavedQids([]);
+    toast.show(`已识别出 ${list.length} 个候选概念，请勾选本次要出题的概念`);
+  }
+
+  function toggleConcept(title: string) {
+    setSelectedTitles((prev) =>
+      prev.includes(title) ? prev.filter((t) => t !== title) : [...prev, title],
+    );
+  }
+
+  async function runOfflineGenerate() {
+    const data = await postGenerate({
+      action: "generate_offline",
+      rawText,
+      fileName,
+      bookEdition,
+      selectedConcepts: selectedTitles,
+      questionCount,
+      includeSubjective,
+      includeObjective,
+    });
+    if (data?.ok && data.draft) {
+      setDraft(data.draft as DraftResult);
+      setPromptText(data.promptText ?? promptText);
+      setSavedQids([]);
+      toast.show("已纯离线提炼出标准化笔记与闭卷练习题");
+    }
+  }
+
+  async function runByokGenerate() {
+    if (!userConfirmed) {
+      setErrorMsg("请先勾选下方的外发内容确认框，再发起单轮 AI 生成。");
+      return;
+    }
+    const data = await postGenerate({
+      action: "generate_byok",
+      rawText,
+      fileName,
+      bookEdition,
+      selectedConcepts: selectedTitles,
+      questionCount,
+      includeSubjective,
+      includeObjective,
+      userConfirmed: true,
+    });
+    if (!data) return;
+    if (data.ok && data.draft) {
+      setDraft(data.draft as DraftResult);
+      setSavedQids([]);
+      toast.show("已通过你配置的 AI 生成标准化笔记与配套习题");
+    } else {
+      setErrorMsg(
+        data.error ||
+          (Array.isArray(data.reasons) ? data.reasons.join("；") : "AI 调用未执行，可改用纯离线提炼或复制指令去网页版生成。"),
+      );
+    }
+  }
+
+  async function copyPromptForWebAi() {
+    let textToCopy = promptText;
+    if (!textToCopy) {
+      const data = await postGenerate({
+        action: "extract",
+        rawText,
+        fileName,
+        bookEdition,
+        selectedConcepts: selectedTitles,
+        questionCount,
+        includeSubjective,
+        includeObjective,
+      });
+      textToCopy = data?.promptText ?? "";
+      setPromptText(textToCopy);
+    }
+    if (!textToCopy) return;
+    try {
+      await navigator.clipboard.writeText(textToCopy);
+      setShowPasteImport(true);
+      toast.show("已复制完整生成指令！粘贴到 DeepSeek / 豆包 / Kimi 后把结果贴回下方即可导入");
+    } catch {
+      setShowPasteImport(true);
+      toast.show("浏览器限制自动复制，请在下方展开指令框手动复制");
+    }
+  }
+
+  async function runImportAiOutput() {
+    if (!aiRawOutput.trim()) {
+      setErrorMsg("请先粘贴 DeepSeek / 豆包 / Kimi 返回的结果文本");
+      return;
+    }
+    const data = await postGenerate({
+      action: "import_ai_result",
+      rawText,
+      fileName,
+      aiRawOutput,
+    });
+    if (data?.ok && data.draft) {
+      setDraft(data.draft as DraftResult);
+      setSavedQids([]);
+      toast.show(
+        data.draft.degraded_plain_text
+          ? "已兼容解析纯文本回复为标准化笔记与自测题"
+          : "已成功解析标准化笔记与主/客观配套习题",
+      );
+    }
+  }
+
+  async function saveToLibrary() {
+    if (!draft) return;
+    const data = await postGenerate({
+      action: "save_to_library",
+      chapterLabel,
+      draftResult: draft,
+    });
+    if (data?.ok) {
+      setSavedQids(data.savedQuestionIds ?? []);
+      setStudio((prev) => ({ ...prev, savedSets: data.savedSets ?? prev.savedSets }));
+      toast.show("已保存到「我的笔记」与「练习中心」，点击下方题目可直接闭卷开练！");
+    }
+  }
+
+  async function deleteSavedSet(conceptId: string) {
+    const data = await postGenerate({ action: "delete_set", conceptId });
+    if (data?.ok) {
+      setStudio((prev) => ({ ...prev, savedSets: data.savedSets ?? [] }));
+      toast.show("已移除该自建笔记题组");
+    }
+  }
+
+  return (
+    <div className="page page-narrow" data-testid="note-studio">
+      <WorkspaceTabs
+        ariaLabel="学习工作区"
+        activeId="notes"
+        tabs={[
+          { id: "study", label: "考点速查", href: "/study" },
+          { id: "map", label: "逻辑地图", href: "/study?view=map" },
+          { id: "notes", label: "上传笔记生题", href: "/study/notes" },
+        ]}
+      />
+
+      <PageHeader
+        eyebrow="已有笔记入口"
+        title="上传或粘贴笔记，生成标准化笔记与配套习题"
+        description="把你自己整理的讲义、读书笔记变成「3 分钟速查结构化笔记 + 闭卷主观大题 + 客观选择题」，选中任意一道即可直接进入练习页作答。"
+        meta={
+          <>
+            <Tag tone="primary">{studio.scopeLabel}</Tag>
+            <Tag tone={studio.aiReady ? "success" : undefined}>
+              {studio.aiReady
+                ? studio.isLocalLoopback
+                  ? `已连本机模型 · ${studio.model}`
+                  : `已连在线 AI · ${studio.model}`
+                : "纯离线 / 网页版 AI 均可用"}
+            </Tag>
+          </>
+        }
+      />
+
+      {errorMsg && (
+        <Callout tone="warn" title="请检查这一步">
+          <p>{errorMsg}</p>
+        </Callout>
+      )}
+
+      {/* 步骤 1：上传或粘贴个人笔记 */}
+      <section className="surface surface-pad stack" aria-label="步骤一：导入你的笔记">
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+          <strong className="text-sm">① 导入你的心理学笔记</strong>
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              onClick={() => {
+                setFileName("心理测量-效度复习笔记.md");
+                setChapterLabel("我的笔记 · 效度专题");
+                setRawText(SAMPLE_PSYCH_NOTE);
+                void runExtract(SAMPLE_PSYCH_NOTE, "心理测量-效度复习笔记.md");
+              }}
+            >
+              填入示例笔记试体验
+            </button>
+            <label className="btn btn-sm" style={{ cursor: "pointer" }}>
+              <IconNotebook size={14} />
+              选择 .md / .txt 文件
+              <input
+                type="file"
+                accept=".md,.txt,.markdown,text/plain,text/markdown"
+                style={{ display: "none" }}
+                onChange={(e) => void handleFileUpload(e.target.files?.[0] ?? null)}
+              />
+            </label>
+          </div>
+        </div>
+
+        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+          <label className="stack-xs" style={{ flex: 1, minWidth: 200 }}>
+            <span className="text-xs subtle">专题/章节名称</span>
+            <input
+              type="text"
+              className="input"
+              value={chapterLabel}
+              onChange={(e) => setChapterLabel(e.target.value)}
+              placeholder="例如：心理测量学 · 效度笔记"
+            />
+          </label>
+          <label className="stack-xs" style={{ flex: 1, minWidth: 220 }}>
+            <span className="text-xs subtle">对应书目或讲义版本</span>
+            <input
+              type="text"
+              className="input"
+              value={bookEdition}
+              onChange={(e) => setBookEdition(e.target.value)}
+              placeholder="例如：戴海崎《心理与教育测量》第 4 版"
+            />
+          </label>
+          {(studio.userNotes ?? []).length > 0 && (
+            <label className="stack-xs" style={{ flex: 1, minWidth: 200 }}>
+              <span className="text-xs subtle">或直接载入已有学习笔记</span>
+              <select
+                aria-label="载入已有学习笔记"
+                className="select select-sm"
+                defaultValue=""
+                onChange={(e) => {
+                  const hit = (studio.userNotes ?? []).find((n) => n.note_id === e.target.value);
+                  if (!hit) return;
+                  const composed = `# ${hit.title}\n${hit.content}`;
+                  setFileName(hit.title);
+                  setChapterLabel(hit.title.slice(0, 32));
+                  setRawText(composed);
+                  void runExtract(composed, hit.title);
+                }}
+              >
+                <option value="">选择一篇你在学习页写过的笔记…</option>
+                {(studio.userNotes ?? []).map((n) => (
+                  <option key={n.note_id} value={n.note_id}>
+                    {n.title.startsWith("客观错题：") ? `[错题] ${n.title}` : n.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+        </div>
+
+        <div
+          className="note-dropzone"
+          data-drag={dragOver ? "true" : undefined}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(e) => {
+            e.preventDefault();
+            setDragOver(false);
+            const f = e.dataTransfer.files?.[0] ?? null;
+            if (f) void handleFileUpload(f);
+          }}
+        >
+          <textarea
+            id="note-upload-textarea"
+            className="textarea"
+            style={{ minHeight: 150, border: 0, background: "transparent", boxShadow: "none" }}
+            value={rawText}
+            onChange={(e) => setRawText(e.target.value)}
+            placeholder="把你的 Markdown / 文本笔记粘贴在这里，或直接拖入 .md / .txt 文件（建议用 # 标题分段，方便自动切分概念）…"
+          />
+        </div>
+
+        <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+          <span className="text-xs subtle">
+            当前 {rawText.trim().length} 字{fileName ? ` · 来源文件：${fileName}` : ""} · 开源首版支持纯文本与 Markdown（拍照/PDF 识别在后续版本开放）
+          </span>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={busy || !rawText.trim()}
+            onClick={() => void runExtract()}
+          >
+            识别概念并预览
+            <IconArrowRight size={14} />
+          </button>
+        </div>
+      </section>
+
+      {/* 步骤 2：预览识别结果、勾选概念与生成方式 */}
+      {extracted.length > 0 && (
+        <section className="surface surface-pad stack" aria-label="步骤二：勾选要练的概念与出题设置">
+          <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <strong className="text-sm">② 勾选本次要生成笔记与习题的概念</strong>
+            <span className="text-xs subtle num">
+              已勾选 {selectedTitles.length} / {extracted.length} 个概念
+            </span>
+          </div>
+
+          <div className="concept-check-grid" role="group" aria-label="识别出的候选概念">
+            {extracted.map((c) => {
+              const checked = selectedTitles.includes(c.title);
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  className="concept-check-item"
+                  aria-pressed={checked}
+                  onClick={() => toggleConcept(c.title)}
+                >
+                  <div className="row-between" style={{ width: "100%", gap: 6 }}>
+                    <strong className="text-sm">{c.title}</strong>
+                    {checked && <IconCheck size={14} />}
+                  </div>
+                  <p className="text-xs subtle" style={{ lineHeight: 1.5 }}>
+                    {c.excerpt.slice(0, 72)}
+                    {c.excerpt.length > 72 ? "…" : ""}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <span className="text-xs subtle">计划出题数</span>
+            <Segmented
+              ariaLabel="计划出题数"
+              value={String(questionCount)}
+              onChange={(v) => setQuestionCount(Number(v))}
+              items={[
+                { value: "3", label: "3 题" },
+                { value: "4", label: "4 题" },
+                { value: "6", label: "6 题" },
+              ]}
+            />
+            <label className="check-item">
+              <input
+                type="checkbox"
+                checked={includeSubjective}
+                onChange={(e) => setIncludeSubjective(e.target.checked)}
+              />
+              <span className="text-xs">含主观大题 + 采分点</span>
+            </label>
+            <label className="check-item">
+              <input
+                type="checkbox"
+                checked={includeObjective}
+                onChange={(e) => setIncludeObjective(e.target.checked)}
+              />
+              <span className="text-xs">含客观选择题</span>
+            </label>
+          </div>
+
+          {studio.aiReady ? (
+            <div className="callout" data-tone="info">
+              <div className="callout-body">
+                <p className="callout-title">外发与费用透明说明</p>
+                <p>
+                  准备发送 <strong>{rawText.trim().length} 字</strong>（仅含你自己上传/粘贴的笔记，绝不含受版权保护的内置题库），预计生成 <strong>{questionCount} 道题</strong>，适用范围：<strong>{studio.scopeLabel}</strong>。费用由你自己的账号承担（{costLabel || "按服务商实扣"}）。
+                </p>
+              </div>
+            </div>
+          ) : (
+            <p className="text-xs subtle">
+              当前仅处理你自己的笔记（{rawText.trim().length} 字 · 预计 {questionCount} 题 · 纯离线零费用，也可一键复制指令去网页版 DeepSeek / 豆包 / Kimi 生成后贴回导入）。
+            </p>
+          )}
+
+          {studio.aiReady && (
+            <label className="check-item">
+              <input
+                type="checkbox"
+                checked={userConfirmed}
+                onChange={(e) => setUserConfirmed(e.target.checked)}
+              />
+              <span className="text-xs">
+                我已核对以上发送内容、概念范围与费用承担方，同意发起本次单轮 AI 生成
+              </span>
+            </label>
+          )}
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            {studio.aiReady && (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                disabled={busy || selectedTitles.length === 0 || !userConfirmed}
+                onClick={() => void runByokGenerate()}
+              >
+                <IconCompass size={14} />
+                {busy ? "正在生成…" : "一键用 AI 生成笔记与习题"}
+              </button>
+            )}
+            <button
+              type="button"
+              className={studio.aiReady ? "btn btn-sm" : "btn btn-primary btn-sm"}
+              disabled={busy || selectedTitles.length === 0}
+              onClick={() => void runOfflineGenerate()}
+            >
+              纯离线本地快速提炼
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy || selectedTitles.length === 0}
+              onClick={() => void copyPromptForWebAi()}
+            >
+              <IconNotebook size={14} />
+              复制指令去 DeepSeek / 豆包 / Kimi
+            </button>
+            {!studio.aiReady && (
+              <Link href="/tools?section=byok" className="btn btn-ghost btn-sm">
+                接上我的 AI 账号
+              </Link>
+            )}
+          </div>
+
+          {showPasteImport && (
+            <div className="stack-sm" style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+              <strong className="text-xs">粘贴网页版 AI 生成的结果，自动转成标准化笔记与可练题库</strong>
+              <textarea
+                id="ai-paste-import"
+                className="textarea"
+                style={{ minHeight: 110 }}
+                value={aiRawOutput}
+                onChange={(e) => setAiRawOutput(e.target.value)}
+                placeholder="把 DeepSeek / 豆包 / Kimi 返回的 JSON 或文字直接粘贴在这里…"
+              />
+              <div className="row" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy || !aiRawOutput.trim()}
+                  onClick={() => void runImportAiOutput()}
+                >
+                  解析 AI 结果并预览
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowPasteImport(false)}
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+          )}
+
+          {promptText && (
+            <Disclosure summary="查看将发给 AI 的完整生成指令（透明检视）">
+              <pre
+                className="text-xs"
+                style={{
+                  whiteSpace: "pre-wrap",
+                  margin: 0,
+                  maxHeight: 220,
+                  overflowY: "auto",
+                  lineHeight: 1.55,
+                }}
+              >
+                {promptText}
+              </pre>
+            </Disclosure>
+          )}
+        </section>
+      )}
+
+      {/* 步骤 3：生成结果预览、覆盖清单与一键入库开练 */}
+      {draft && (
+        <section className="surface surface-pad stack" aria-label="步骤三：预览标准化笔记与配套习题">
+          <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <strong className="text-sm">③ 核对覆盖情况与生成结果</strong>
+            <div className="row" style={{ gap: 6 }}>
+              <Tag tone="success">
+                标准化笔记 {draft.standardized_notes.length} 份
+              </Tag>
+              <Tag tone="primary">
+                主观大题 {draft.subjective_exercises.length} 道
+              </Tag>
+              {draft.objective_exercises.length > 0 && (
+                <Tag>客观选择题 {draft.objective_exercises.length} 道</Tag>
+              )}
+            </div>
+          </div>
+
+          {/* 覆盖与未覆盖清单（V2.5 §03 明确要求） */}
+          <div className="coverage-grid">
+            <div className="gen-card">
+              <span className="text-xs" style={{ fontWeight: 650, color: "var(--success)" }}>
+                已出题覆盖（{draft.coverage.covered_concepts.length}）
+              </span>
+              <p className="text-xs subtle" style={{ marginTop: 4 }}>
+                {draft.coverage.covered_concepts.length > 0
+                  ? draft.coverage.covered_concepts.join("、")
+                  : "暂无"}
+              </p>
+            </div>
+            <div className="gen-card">
+              <span className="text-xs" style={{ fontWeight: 650, color: "var(--warn)" }}>
+                尚未覆盖（{draft.coverage.uncovered_concepts.length}）
+              </span>
+              <p className="text-xs subtle" style={{ marginTop: 4 }}>
+                {draft.coverage.uncovered_concepts.length > 0
+                  ? draft.coverage.uncovered_concepts.join("、")
+                  : "全部已勾选概念均已覆盖"}
+              </p>
+            </div>
+          </div>
+
+          {draft.coverage.conflicts_or_gaps.length > 0 && (
+            <Callout tone="info" title="提示与补充说明">
+              {draft.coverage.conflicts_or_gaps.map((g, i) => (
+                <p key={i}>{g}</p>
+              ))}
+            </Callout>
+          )}
+
+          {/* 标准化笔记预览（支持入库前微调） */}
+          <div className="stack-sm">
+            <strong className="text-xs subtle">生成的标准化笔记（点击「微调」可先修改措辞，入库后同步进入「考点速查」与个人笔记）</strong>
+            {draft.standardized_notes.map((n, idx) => (
+              <article key={idx} className="gen-card gen-card-soft stack-xs">
+                <div className="row-between">
+                  <strong className="text-sm">{n.concept_title}</strong>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setEditingNoteIdx(editingNoteIdx === idx ? null : idx)}
+                    >
+                      {editingNoteIdx === idx ? "完成微调" : "微调"}
+                    </button>
+                    <Tag tone="primary">标准化速查卡</Tag>
+                  </div>
+                </div>
+                {editingNoteIdx === idx ? (
+                  <textarea
+                    className="textarea"
+                    style={{ minHeight: 84 }}
+                    value={n.summary_3min}
+                    onChange={(e) => updateDraftNoteSummary(idx, e.target.value)}
+                  />
+                ) : (
+                  <p className="text-sm">
+                    <InlineMathText text={n.summary_3min} />
+                  </p>
+                )}
+                {n.conditions.length > 0 && (
+                  <p className="text-xs subtle">
+                    <strong>成立条件：</strong>
+                    {n.conditions.join("；")}
+                  </p>
+                )}
+                {n.boundaries.length > 0 && (
+                  <p className="text-xs subtle">
+                    <strong>边界与易混点：</strong>
+                    {n.boundaries.join("；")}
+                  </p>
+                )}
+              </article>
+            ))}
+          </div>
+
+          {/* 配套习题预览（支持入库前微调题干与答案） */}
+          <div className="stack-sm">
+            <strong className="text-xs subtle">生成的配套习题（保存后点任意一题即可直接进入练习页作答）</strong>
+            {draft.subjective_exercises.map((q, idx) => (
+              <div key={idx} className="gen-card gen-card-soft stack-xs">
+                <div className="row-between">
+                  <Tag tone="primary">主观大题 {idx + 1}</Tag>
+                  <div className="row" style={{ gap: 8 }}>
+                    <span className="text-xs subtle">
+                      {q.rubric_points.length} 个采分点
+                      {q.retest_variant ? " · 附新情境复测变式" : ""}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setEditingSubjIdx(editingSubjIdx === idx ? null : idx)}
+                    >
+                      {editingSubjIdx === idx ? "完成微调" : "微调题干/答案"}
+                    </button>
+                  </div>
+                </div>
+                {editingSubjIdx === idx ? (
+                  <div className="stack-xs">
+                    <label className="stack-xs">
+                      <span className="text-xs subtle">题干</span>
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 70 }}
+                        value={q.stem}
+                        onChange={(e) => updateDraftSubj(idx, { stem: e.target.value })}
+                      />
+                    </label>
+                    <label className="stack-xs">
+                      <span className="text-xs subtle">参考答案</span>
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 70 }}
+                        value={q.reference_answer}
+                        onChange={(e) => updateDraftSubj(idx, { reference_answer: e.target.value })}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <p className="text-sm">
+                    <InlineMathText text={q.stem} />
+                  </p>
+                )}
+                <p className="text-xs subtle">
+                  采分点：{q.rubric_points.map((r) => r.title).join(" / ")}
+                </p>
+              </div>
+            ))}
+            {draft.objective_exercises.map((q, idx) => (
+              <div key={idx} className="gen-card gen-card-soft stack-xs">
+                <div className="row-between">
+                  <Tag>客观选择题 {idx + 1}</Tag>
+                  <span className="text-xs subtle">答案：{q.correct_option}</span>
+                </div>
+                <p className="text-sm">
+                  <InlineMathText text={q.stem} />
+                </p>
+              </div>
+            ))}
+          </div>
+
+          <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }}>
+            {savedQids.length === 0 ? (
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busy}
+                  onClick={() => void saveToLibrary()}
+                >
+                  保存到我的笔记与练习题库
+                  <IconArrowRight size={15} />
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={exportDraftMarkdown}
+                >
+                  下载标准化笔记 (.md)
+                </button>
+              </div>
+            ) : (
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <Tag tone="success">已保存入库（{savedQids.length} 道题可练）</Tag>
+                <Link
+                  href={`/practice?question_id=${encodeURIComponent(savedQids[0])}`}
+                  className="btn btn-primary btn-sm"
+                >
+                  立即闭卷练第 1 题
+                  <IconArrowRight size={14} />
+                </Link>
+                <button type="button" className="btn btn-sm" onClick={exportDraftMarkdown}>
+                  下载笔记 (.md)
+                </button>
+                <Link href="/practice/print" className="btn btn-sm">
+                  <IconPrinter size={14} />
+                  导出 PDF / Word
+                </Link>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* 已保存的个人自建笔记题组 */}
+      <section className="surface surface-pad stack" aria-label="我已生成的笔记与题组">
+        <div className="row-between">
+          <strong className="text-sm">我已生成的标准化笔记与题组（{studio.savedSets.length}）</strong>
+          {studio.savedSets.length > 0 && (
+            <Link href="/practice" className="btn btn-ghost btn-sm">
+              去练习中心筛选开练
+            </Link>
+          )}
+        </div>
+        {studio.savedSets.length === 0 ? (
+          <EmptyState
+            art="notes"
+            title="还没有自建笔记题组"
+            description="在上方上传或粘贴你的笔记，几秒就能生成标准化速查笔记和配套习题，选中一道即可直接进入练习页。"
+          />
+        ) : (
+          <div className="directory-list">
+            {studio.savedSets.map((s) => (
+              <div key={s.concept_id} className="directory-list-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <div className="row" style={{ gap: 8 }}>
+                    <strong className="text-sm">{s.title}</strong>
+                    <Tag>{s.chapter}</Tag>
+                  </div>
+                  <div className="row" style={{ gap: 6 }}>
+                    {s.subjective_questions[0] && (
+                      <Link
+                        href={`/practice?question_id=${encodeURIComponent(s.subjective_questions[0].question_id)}`}
+                        className="btn btn-primary btn-sm"
+                      >
+                        去闭卷练这道题
+                        <IconArrowRight size={13} />
+                      </Link>
+                    )}
+                    {s.objective_questions.length > 0 && (
+                      <Link href="/practice?mode=objective" className="btn btn-sm">
+                        练客观题（{s.objective_questions.length}）
+                      </Link>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => exportSavedSetMarkdown(s)}
+                    >
+                      导出 .md
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      aria-label={`删除自建题组：${s.title}`}
+                      onClick={() => void deleteSavedSet(s.concept_id)}
+                    >
+                      <IconTrash size={14} />
+                    </button>
+                  </div>
+                </div>
+                <p className="text-xs subtle">{s.summary_3min.slice(0, 120)}</p>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <Toast message={toast.message} />
+    </div>
+  );
+}

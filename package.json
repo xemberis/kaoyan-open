@@ -1,0 +1,42 @@
+{
+  "name": "kaoyan-open",
+  "version": "0.1.1",
+  "description": "心理学考研工具开源版（M1 完整开源信度样章本地引擎）",
+  "license": "MIT",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev": "npm --workspace apps/web run dev",
+    "build": "npm --workspace apps/web run build",
+    "start": "npm --workspace apps/web run start",
+    "typecheck": "node scripts/typecheck.mjs",
+    "test": "tsx --test tests/*.test.ts",
+    "test:e2e": "node tests/e2e.mjs",
+    "clean": "node scripts/clean.mjs",
+    "hygiene-audit": "node scripts/hygiene-audit.mjs",
+    "export-verify": "tsx scripts/export-verify.ts",
+    "checksums": "node scripts/checksums.mjs",
+    "make-icon": "node scripts/make-icon.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.11.1",
+    "jsqr": "^1.4.0",
+    "katex": "^0.19.1",
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "playwright-core": "^1.66.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3"
+  }
+}

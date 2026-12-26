@@ -1,0 +1,25 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "jsx": "react-jsx",
+    "allowJs": true,
+    "incremental": true,
+    "plugins": [{ "name": "next" }],
+    "baseUrl": ".",
+    "paths": {
+      "@/*": ["./src/*"],
+      "@kaoyan-open/kernel-schema": ["../../packages/kernel-schema/src/index.ts"],
+      "@kaoyan-open/scheduler-engine": ["../../packages/scheduler-engine/src/index.ts"],
+      "@kaoyan-open/print-qr": ["../../packages/print-qr/src/index.ts"],
+      "@kaoyan-open/byok-client": ["../../packages/byok-client/src/index.ts"],
+      "@kaoyan-open/app-core": ["../../packages/app-core/src/index.ts"]
+    }
+  },
+  "include": [
+    "next-env.d.ts",
+    "src/**/*.ts",
+    "src/**/*.tsx",
+    ".next/types/**/*.ts"
+  ],
+  "exclude": ["node_modules"]
+}

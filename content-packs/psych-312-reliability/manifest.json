@@ -1,0 +1,28 @@
+{
+  "pack_id": "psych-312-reliability",
+  "pack_version": "0.1.0",
+  "schema_version": "1.0.0",
+  "subject_group": "psychology",
+  "title": "心理学 312 · 心理测量学 · 信度全章原创内容包",
+  "optional_flag": false,
+  "demo_placeholder": false,
+  "license": "CC-BY-SA-4.0",
+  "source_note": "100% 原创自编 312 心理测量学信度全章教学与练习包，覆盖经典测量理论、信度操作定义、重测、复本、分半、同质性、评分者信度与测量标准误 8 大核心模块，与 M0 演示题及后续封存评测题物理隔离。",
+  "counts": {
+    "exam_scopes": 3,
+    "concepts": 8,
+    "question_families": 8,
+    "initial_questions": 8,
+    "sealed_variants": 11,
+    "micro_checks": 8,
+    "total_questions": 27,
+    "rubric_points": 46
+  },
+  "rights": {
+    "allow_display": true,
+    "allow_in_app_forward": true,
+    "allow_external_processing": false,
+    "allow_training": false
+  },
+  "checksum_sha256": "b9c6cfd372b52baa034c76e7cefb92c572dc14ed61161be3a8b325c4fb3f9aff"
+}

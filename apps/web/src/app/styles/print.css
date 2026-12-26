@@ -1,0 +1,55 @@
+@layer print {
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm 12mm;
+  }
+
+  html,
+  body {
+    background: #ffffff !important;
+    color: #000000;
+    font-size: 11pt;
+  }
+
+  .no-print,
+  .sidebar-rail,
+  .mobile-topbar,
+  .toast-region,
+  .palette-backdrop {
+    display: none !important;
+  }
+
+  .app-main {
+    margin-left: 0 !important;
+    padding: 0 !important;
+  }
+
+  .print-desk {
+    padding: 0;
+  }
+
+  .print-sheet {
+    max-width: none;
+    padding: 0;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  .print-item {
+    break-inside: avoid;
+    border: 1px solid #bbb;
+    border-radius: 6px;
+    padding: 9mm 8mm;
+    margin-bottom: 8mm;
+  }
+
+  .print-lines {
+    height: 44mm;
+    border-top: 1px dashed #999;
+    margin-top: 6mm;
+  }
+}
+
+
+}

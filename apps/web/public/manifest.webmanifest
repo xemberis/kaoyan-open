@@ -1,0 +1,17 @@
+{
+  "name": "心理学考研开源版 · 本地学习工作台",
+  "short_name": "心理学考研",
+  "description": "纯离线优先的心理学考研本地学习引擎：速查、闭卷独答、逐点核对、换题复测、A4 分印与二维码离线定位。",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#1b365d",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/kaoyan-open.ico",
+      "sizes": "48x48",
+      "type": "image/x-icon"
+    }
+  ]
+}

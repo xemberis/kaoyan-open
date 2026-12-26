@@ -1,0 +1,12 @@
+node_modules/
+apps/web/.next/
+apps/web/next-env.d.ts
+data-local/
+data-private/
+exports/
+backups/
+logs/
+tmp-test/
+*.tsbuildinfo
+.env
+.env.local
