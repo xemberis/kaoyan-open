@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   BYOK_PRESETS,
+  auditAiAnalysisOutput,
   clearByokSecret,
   evaluateOutboundConsent,
   executeSingleTurnByok,
@@ -45,8 +46,14 @@ import { DAY_MS, evaluateWindowState, resolveLatestJudgments } from "@kaoyan-ope
 
 function readDiskBuildId(): string {
   try {
-    const p = path.join(resolveRepoRoot(), "apps", "web", ".next", "BUILD_ID");
-    if (fs.existsSync(p)) return fs.readFileSync(p, "utf8").trim() || "dev";
+    const root = resolveRepoRoot();
+    const candidates = [
+      path.join(root, "apps", "web", ".next", "BUILD_ID"),
+      path.join(root, "app", "apps", "web", ".next", "BUILD_ID"),
+    ];
+    for (const p of candidates) {
+      if (fs.existsSync(p)) return fs.readFileSync(p, "utf8").trim() || "dev";
+    }
   } catch {
     // ignore
   }
@@ -177,7 +184,9 @@ export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER
 
   return {
     ok: true,
+    app: "kaoyan-open",
     dbReady: true,
+    portableMode: fs.existsSync(path.join(resolveRepoRoot(), "PORTABLE_MANIFEST.json")),
     buildId: SERVER_BUILD_ID,
     schemaVersion: SUPPORTED_SCHEMA_VERSION,
     dbUserVersion: Number(db.pragma("user_version", { simple: true }) || 0),
@@ -189,6 +198,7 @@ export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER
     now: clock.now,
     railSummary: {
       scopeName: activeScopeRow?.school_name ?? fallbackScopeRow?.school_name ?? "312 心理学统考",
+      packTitles: enabledPacks.map((p) => p.title),
       totalConcepts,
       practicedConcepts,
       recoveredPoints,
@@ -437,7 +447,9 @@ export async function handleByokAction(
 
   if (body.action === "run") {
     const res = await executeSingleTurnByok(commonReq, { repoRoot });
-    return { ok: true, ...res };
+    const guardAudit =
+      res.executed && res.outputText ? auditAiAnalysisOutput(res.outputText) : null;
+    return { ok: true, ...res, guardAudit };
   }
 
   throw new Error("未知 BYOK 操作");

@@ -81,6 +81,23 @@ interface DraftResult {
   source_label: string;
 }
 
+interface DraftGuardFinding {
+  ruleId: string;
+  discipline: string;
+  severity: "high" | "medium";
+  title: string;
+  matchedSnippet: string;
+  correction: string;
+}
+
+interface DraftGuardAudit {
+  passed: boolean;
+  guardVersion: string;
+  totalRulesChecked: number;
+  findings: DraftGuardFinding[];
+  summaryLabel: string;
+}
+
 interface SavedSet {
   concept_id: string;
   title: string;
@@ -97,6 +114,13 @@ interface UserNoteItem {
   updated_at: number;
 }
 
+interface TopicPresetItem {
+  id: string;
+  discipline: "心理学导论" | "实验心理学" | "心理统计" | "心理测量";
+  title: string;
+  summary_seed: string;
+}
+
 interface StudioData {
   scopeLabel: string;
   defaultBookEdition: string;
@@ -107,7 +131,35 @@ interface StudioData {
   isLocalLoopback: boolean;
   savedSets: SavedSet[];
   userNotes?: UserNoteItem[];
+  topicPresets?: TopicPresetItem[];
+  installedConceptTopics?: Array<{ concept_id: string; title: string; chapter: string }>;
+  weakTopics?: Array<{ concept_id: string; title: string; m_score: number }>;
 }
+
+type StudioSourceMode = "note" | "topic";
+type TopicFocusMode =
+  | "balanced"
+  | "boundary_compare"
+  | "experiment_design"
+  | "stats_method"
+  | "application";
+type TopicDifficulty = "foundation" | "exam_standard" | "challenge";
+
+const TOPIC_DISCIPLINES = ["全部", "心理学导论", "实验心理学", "心理统计", "心理测量"] as const;
+
+const TOPIC_FOCUS_OPTIONS: Array<{ value: TopicFocusMode; label: string }> = [
+  { value: "balanced", label: "综合均衡（概念 + 条件 + 应用）" },
+  { value: "boundary_compare", label: "概念辨析与易混边界" },
+  { value: "experiment_design", label: "实验设计与变量控制" },
+  { value: "stats_method", label: "统计选型与推导条件" },
+  { value: "application", label: "真实情境与案例应用" },
+];
+
+const TOPIC_DIFFICULTY_OPTIONS: Array<{ value: TopicDifficulty; label: string }> = [
+  { value: "foundation", label: "基础巩固" },
+  { value: "exam_standard", label: "考研真题风格" },
+  { value: "challenge", label: "易混拔高" },
+];
 
 const SAMPLE_PSYCH_NOTE = `# 效度与信度的关系
 信度是效度的必要非充分条件。随机误差同时降低信度与效度；系统误差稳定混入真分数，不降低信度，但会严重损害效度。
@@ -123,23 +175,37 @@ const SAMPLE_PSYCH_NOTE = `# 效度与信度的关系
 export function NoteStudioClient({
   initialData,
   initialNoteId = null,
+  initialMode = "note",
 }: {
   initialData: StudioData;
   initialNoteId?: string | null;
+  initialMode?: StudioSourceMode;
 }) {
   const prefillNote = initialNoteId
     ? (initialData.userNotes ?? []).find((n) => n.note_id === initialNoteId) ?? null
     : null;
+  const [sourceMode, setSourceMode] = useState<StudioSourceMode>(prefillNote ? "note" : initialMode);
   const [studio, setStudio] = useState<StudioData>(initialData);
   const [rawText, setRawText] = useState(() =>
     prefillNote ? `# ${prefillNote.title}\n${prefillNote.content}` : "",
   );
   const [fileName, setFileName] = useState(() => prefillNote?.title ?? "");
   const [chapterLabel, setChapterLabel] = useState(() =>
-    prefillNote ? prefillNote.title.slice(0, 32) : "我的笔记专题",
+    prefillNote
+      ? prefillNote.title.slice(0, 32)
+      : initialMode === "topic"
+        ? "按主题自建专题"
+        : "我的笔记专题",
   );
   const [bookEdition, setBookEdition] = useState(initialData.defaultBookEdition);
   const [dragOver, setDragOver] = useState(false);
+
+  // No-note topic generation state
+  const [disciplineFilter, setDisciplineFilter] = useState<(typeof TOPIC_DISCIPLINES)[number]>("全部");
+  const [selectedTopics, setSelectedTopics] = useState<string[]>([]);
+  const [customTopicInput, setCustomTopicInput] = useState("");
+  const [topicFocus, setTopicFocus] = useState<TopicFocusMode>("balanced");
+  const [difficulty, setDifficulty] = useState<TopicDifficulty>("exam_standard");
 
   // Step 2: extracted concepts & config
   const [extracted, setExtracted] = useState<ExtractedConcept[]>([]);
@@ -157,6 +223,8 @@ export function NoteStudioClient({
 
   // Step 3: preview & save
   const [draft, setDraft] = useState<DraftResult | null>(null);
+  const [draftGuardAudit, setDraftGuardAudit] = useState<DraftGuardAudit | null>(null);
+  const [guardRechecking, setGuardRechecking] = useState(false);
   const [editingNoteIdx, setEditingNoteIdx] = useState<number | null>(null);
   const [editingSubjIdx, setEditingSubjIdx] = useState<number | null>(null);
   const [savedQids, setSavedQids] = useState<string[]>([]);
@@ -249,6 +317,58 @@ export function NoteStudioClient({
     });
   }
 
+  async function recheckDraftGuard() {
+    if (!draft) return;
+    const parts: string[] = [];
+    for (const n of draft.standardized_notes) {
+      parts.push(
+        n.concept_title,
+        n.summary_3min,
+        ...n.formulas,
+        ...n.conditions,
+        ...n.boundaries,
+        ...n.common_confusions,
+        n.counter_example,
+      );
+    }
+    for (const q of draft.subjective_exercises) {
+      parts.push(q.stem, q.reference_answer, ...q.outline_hints);
+      for (const r of q.rubric_points) {
+        parts.push(r.title, r.rule_text, ...r.accept_examples, r.remediation_text);
+      }
+      if (q.retest_variant?.stem) parts.push(q.retest_variant.stem);
+      if (q.retest_variant?.reference_answer) parts.push(q.retest_variant.reference_answer);
+    }
+    for (const oq of draft.objective_exercises) {
+      parts.push(oq.stem, oq.reference_answer);
+      const letter = String(oq.correct_option || "").trim().toUpperCase().slice(0, 1);
+      const correctOpt = oq.options.find((opt) => opt.trim().toUpperCase().startsWith(letter));
+      if (correctOpt) parts.push(correctOpt);
+    }
+    const joined = parts.filter(Boolean).join("\n").trim();
+    if (!joined) return;
+    setGuardRechecking(true);
+    try {
+      const res = await fetch("/api/review/audit-ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: joined.slice(0, 29000) }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.audit) {
+        const nextAudit = out.audit as DraftGuardAudit;
+        setDraftGuardAudit(nextAudit);
+        toast.show(
+          nextAudit.passed
+            ? "修改后的草稿已全部通过 12 条心理学防幻觉核查"
+            : `仍有 ${nextAudit.findings.length} 处高危口误待修正`,
+        );
+      }
+    } finally {
+      setGuardRechecking(false);
+    }
+  }
+
   function updateDraftSubj(idx: number, patch: Partial<GeneratedSubjectiveExercise>) {
     setDraft((prev) => {
       if (!prev) return prev;
@@ -270,6 +390,9 @@ export function NoteStudioClient({
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        if (data.guardAudit) {
+          setDraftGuardAudit(data.guardAudit as DraftGuardAudit);
+        }
         setErrorMsg(data.error || "处理失败，请检查输入后重试");
         return null;
       }
@@ -290,6 +413,7 @@ export function NoteStudioClient({
     setChapterLabel(file.name.replace(/\.(md|txt|markdown)$/i, "").slice(0, 32) || "我的笔记专题");
     setRawText(text);
     setDraft(null);
+    setDraftGuardAudit(null);
     setSavedQids([]);
     toast.show(`已读取「${file.name}」，点击「识别概念并预览」进入下一步`);
   }
@@ -316,6 +440,7 @@ export function NoteStudioClient({
     setPromptText(data.promptText ?? "");
     setCostLabel(data.estimate?.estimatedCostLabel ?? "");
     setDraft(null);
+    setDraftGuardAudit(null);
     setSavedQids([]);
     toast.show(`已识别出 ${list.length} 个候选概念，请勾选本次要出题的概念`);
   }
@@ -326,44 +451,124 @@ export function NoteStudioClient({
     );
   }
 
-  async function runOfflineGenerate() {
-    const data = await postGenerate({
-      action: "generate_offline",
-      rawText,
-      fileName,
-      bookEdition,
-      selectedConcepts: selectedTitles,
-      questionCount,
-      includeSubjective,
-      includeObjective,
+  function toggleTopic(title: string) {
+    setSelectedTopics((prev) => {
+      if (prev.includes(title)) return prev.filter((t) => t !== title);
+      if (prev.length >= 12) {
+        toast.show("单次最多同时选择 12 个主题");
+        return prev;
+      }
+      return [...prev, title];
     });
+  }
+
+  function addCustomTopics() {
+    const items = customTopicInput
+      .split(/[\n,，、;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (items.length === 0) return;
+    setSelectedTopics((prev) => {
+      const merged = Array.from(new Set([...prev, ...items])).slice(0, 12);
+      return merged;
+    });
+    setCustomTopicInput("");
+    setErrorMsg(null);
+  }
+
+  function switchSourceMode(next: StudioSourceMode) {
+    setSourceMode(next);
+    setErrorMsg(null);
+    if (next === "topic" && chapterLabel === "我的笔记专题") {
+      setChapterLabel("按主题自建专题");
+    } else if (next === "note" && chapterLabel === "按主题自建专题") {
+      setChapterLabel("我的笔记专题");
+    }
+  }
+
+  async function runOfflineGenerate() {
+    if (sourceMode === "topic" && selectedTopics.length === 0) {
+      setErrorMsg("请先点选下方 312 高频专题或输入至少 1 个心理学考点主题。");
+      return;
+    }
+    const data = await postGenerate(
+      sourceMode === "topic"
+        ? {
+            action: "generate_offline",
+            sourceMode: "topic",
+            topicList: selectedTopics,
+            topicFocus,
+            difficulty,
+            bookEdition,
+            questionCount,
+            includeSubjective,
+            includeObjective,
+          }
+        : {
+            action: "generate_offline",
+            sourceMode: "note",
+            rawText,
+            fileName,
+            bookEdition,
+            selectedConcepts: selectedTitles,
+            questionCount,
+            includeSubjective,
+            includeObjective,
+          },
+    );
     if (data?.ok && data.draft) {
       setDraft(data.draft as DraftResult);
+      setDraftGuardAudit((data.guardAudit as DraftGuardAudit | undefined) ?? null);
       setPromptText(data.promptText ?? promptText);
       setSavedQids([]);
-      toast.show("已纯离线提炼出标准化笔记与闭卷练习题");
+      toast.show(
+        sourceMode === "topic"
+          ? "已免笔记纯离线生成标准化速查卡与闭卷练习题"
+          : "已纯离线提炼出标准化笔记与闭卷练习题",
+      );
     }
   }
 
   async function runByokGenerate() {
+    if (sourceMode === "topic" && selectedTopics.length === 0) {
+      setErrorMsg("请先点选或输入至少 1 个心理学考点主题。");
+      return;
+    }
     if (!userConfirmed) {
       setErrorMsg("请先勾选下方的外发内容确认框，再发起单轮 AI 生成。");
       return;
     }
-    const data = await postGenerate({
-      action: "generate_byok",
-      rawText,
-      fileName,
-      bookEdition,
-      selectedConcepts: selectedTitles,
-      questionCount,
-      includeSubjective,
-      includeObjective,
-      userConfirmed: true,
-    });
+    const data = await postGenerate(
+      sourceMode === "topic"
+        ? {
+            action: "generate_byok",
+            sourceMode: "topic",
+            topicList: selectedTopics,
+            topicFocus,
+            difficulty,
+            bookEdition,
+            questionCount,
+            includeSubjective,
+            includeObjective,
+            userConfirmed: true,
+          }
+        : {
+            action: "generate_byok",
+            sourceMode: "note",
+            rawText,
+            fileName,
+            bookEdition,
+            selectedConcepts: selectedTitles,
+            questionCount,
+            includeSubjective,
+            includeObjective,
+            userConfirmed: true,
+          },
+    );
     if (!data) return;
     if (data.ok && data.draft) {
       setDraft(data.draft as DraftResult);
+      setDraftGuardAudit((data.guardAudit as DraftGuardAudit | undefined) ?? null);
       setSavedQids([]);
       toast.show("已通过你配置的 AI 生成标准化笔记与配套习题");
     } else {
@@ -375,18 +580,37 @@ export function NoteStudioClient({
   }
 
   async function copyPromptForWebAi() {
-    let textToCopy = promptText;
+    if (sourceMode === "topic" && selectedTopics.length === 0) {
+      setErrorMsg("请先点选或输入至少 1 个心理学考点主题。");
+      return;
+    }
+    let textToCopy = sourceMode === "topic" ? "" : promptText;
     if (!textToCopy) {
-      const data = await postGenerate({
-        action: "extract",
-        rawText,
-        fileName,
-        bookEdition,
-        selectedConcepts: selectedTitles,
-        questionCount,
-        includeSubjective,
-        includeObjective,
-      });
+      const data = await postGenerate(
+        sourceMode === "topic"
+          ? {
+              action: "extract",
+              sourceMode: "topic",
+              topicList: selectedTopics,
+              topicFocus,
+              difficulty,
+              bookEdition,
+              questionCount,
+              includeSubjective,
+              includeObjective,
+            }
+          : {
+              action: "extract",
+              sourceMode: "note",
+              rawText,
+              fileName,
+              bookEdition,
+              selectedConcepts: selectedTitles,
+              questionCount,
+              includeSubjective,
+              includeObjective,
+            },
+      );
       textToCopy = data?.promptText ?? "";
       setPromptText(textToCopy);
     }
@@ -394,7 +618,7 @@ export function NoteStudioClient({
     try {
       await navigator.clipboard.writeText(textToCopy);
       setShowPasteImport(true);
-      toast.show("已复制完整生成指令！粘贴到 DeepSeek / 豆包 / Kimi 后把结果贴回下方即可导入");
+      toast.show("已复制完整出题指令！粘贴到 DeepSeek / 豆包 / Kimi 后把结果贴回下方即可导入");
     } catch {
       setShowPasteImport(true);
       toast.show("浏览器限制自动复制，请在下方展开指令框手动复制");
@@ -408,12 +632,15 @@ export function NoteStudioClient({
     }
     const data = await postGenerate({
       action: "import_ai_result",
+      sourceMode,
+      topicList: sourceMode === "topic" ? selectedTopics : undefined,
       rawText,
       fileName,
       aiRawOutput,
     });
     if (data?.ok && data.draft) {
       setDraft(data.draft as DraftResult);
+      setDraftGuardAudit((data.guardAudit as DraftGuardAudit | undefined) ?? null);
       setSavedQids([]);
       toast.show(
         data.draft.degraded_plain_text
@@ -453,14 +680,14 @@ export function NoteStudioClient({
         tabs={[
           { id: "study", label: "考点速查", href: "/study" },
           { id: "map", label: "逻辑地图", href: "/study?view=map" },
-          { id: "notes", label: "上传笔记生题", href: "/study/notes" },
+          { id: "notes", label: "主题/笔记生题", href: "/study/notes" },
         ]}
       />
 
       <PageHeader
-        eyebrow="已有笔记入口"
-        title="上传或粘贴笔记，生成标准化笔记与配套习题"
-        description="把你自己整理的讲义、读书笔记变成「3 分钟速查结构化笔记 + 闭卷主观大题 + 客观选择题」，选中任意一道即可直接进入练习页作答。"
+        eyebrow="智能生题工坊"
+        title="免笔记按主题出题，或上传笔记生成专属题库"
+        description="没整理笔记可以直接选 312 高频主题或输入任意考点生成新题；有自己的讲义也能一键提炼成标准化速查卡与主客观闭卷题，入库前自动过 12 条心理学防幻觉核查。"
         meta={
           <>
             <Tag tone="primary">{studio.scopeLabel}</Tag>
@@ -481,8 +708,326 @@ export function NoteStudioClient({
         </Callout>
       )}
 
-      {/* 步骤 1：上传或粘贴个人笔记 */}
-      <section className="surface surface-pad stack" aria-label="步骤一：导入你的笔记">
+      <div className="row-between" style={{ flexWrap: "wrap", gap: 10 }} data-testid="studio-mode-switcher">
+        <Segmented
+          ariaLabel="选择生题方式"
+          value={sourceMode}
+          onChange={switchSourceMode}
+          items={[
+            { value: "note", label: "上传/粘贴已有笔记" },
+            { value: "topic", label: "按考点/主题出题（无需笔记）" },
+          ]}
+        />
+        <span className="text-xs subtle">
+          {sourceMode === "topic"
+            ? "零笔记即可选考纲专题、薄弱点或自定义考点直接出题"
+            : "基于你的 Markdown / 文本讲义提炼速查卡与闭卷题"}
+        </span>
+      </div>
+
+      {/* 模式 B：免笔记按考点/主题直接出题 */}
+      {sourceMode === "topic" && (
+        <section
+          className="surface surface-pad stack"
+          aria-label="免笔记按主题或考点直接出题"
+          data-testid="topic-generator-panel"
+        >
+          <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
+            <strong className="text-sm">① 选择或输入你想练的心理学考点/主题（无需上传笔记）</strong>
+            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+              {(studio.weakTopics ?? []).length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-soft btn-sm"
+                  onClick={() => {
+                    const titles = (studio.weakTopics ?? []).map((w) => w.title);
+                    setSelectedTopics((prev) => Array.from(new Set([...prev, ...titles])).slice(0, 12));
+                    toast.show(`已载入 ${titles.length} 个当前薄弱考点`);
+                  }}
+                >
+                  载入我的薄弱考点（{(studio.weakTopics ?? []).length}）
+                </button>
+              )}
+              {(studio.installedConceptTopics ?? []).length > 0 && (
+                <select
+                  aria-label="从已挂载内容包加入考点标题"
+                  className="select select-sm"
+                  defaultValue=""
+                  onChange={(e) => {
+                    if (!e.target.value) return;
+                    toggleTopic(e.target.value);
+                    e.target.value = "";
+                  }}
+                >
+                  <option value="">+ 从已挂载内容包加考点…</option>
+                  {(studio.installedConceptTopics ?? []).map((c) => (
+                    <option key={c.concept_id} value={c.title}>
+                      {c.chapter} · {c.title}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </div>
+
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }} role="group" aria-label="按学科筛选高频专题">
+            {TOPIC_DISCIPLINES.map((disc) => (
+              <button
+                key={disc}
+                type="button"
+                className="tag-pill"
+                aria-pressed={disciplineFilter === disc}
+                onClick={() => setDisciplineFilter(disc)}
+              >
+                {disc}
+              </button>
+            ))}
+          </div>
+
+          <div className="row" style={{ gap: 6, flexWrap: "wrap" }} role="group" aria-label="312 高频专题快捷选择">
+            {(studio.topicPresets ?? [])
+              .filter((p) => disciplineFilter === "全部" || p.discipline === disciplineFilter)
+              .map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="tag-pill"
+                  aria-pressed={selectedTopics.includes(p.title)}
+                  onClick={() => toggleTopic(p.title)}
+                >
+                  {p.title}
+                </button>
+              ))}
+          </div>
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap", alignItems: "flex-end" }}>
+            <label className="stack-xs" style={{ flex: 1, minWidth: 240 }}>
+              <span className="text-xs subtle">自由输入自定义考点或主题（逗号或换行分隔，支持任意心理学章节）</span>
+              <input
+                type="text"
+                className="input"
+                aria-label="自定义输入心理学考点或主题"
+                value={customTopicInput}
+                onChange={(e) => setCustomTopicInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    addCustomTopics();
+                  }
+                }}
+                placeholder="例如：记忆的三级加工模型、埃里克森人格发展八阶段…"
+              />
+            </label>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={!customTopicInput.trim()}
+              onClick={addCustomTopics}
+            >
+              添加主题
+            </button>
+          </div>
+
+          {selectedTopics.length > 0 && (
+            <div className="stack-xs">
+              <div className="row-between" style={{ gap: 8 }}>
+                <span className="text-xs subtle">已选出题主题（{selectedTopics.length} / 12 · 点击可移除）</span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setSelectedTopics([])}
+                >
+                  清空已选
+                </button>
+              </div>
+              <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                {selectedTopics.map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className="tag-pill"
+                    aria-pressed="true"
+                    onClick={() => toggleTopic(t)}
+                  >
+                    {t} ×
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
+            <label className="stack-xs" style={{ flex: 1, minWidth: 180 }}>
+              <span className="text-xs subtle">专题名称</span>
+              <input
+                type="text"
+                className="input"
+                value={chapterLabel}
+                onChange={(e) => setChapterLabel(e.target.value)}
+                placeholder="例如：实验心理学 · 信号检测论专项"
+              />
+            </label>
+            <label className="stack-xs" style={{ flex: 1, minWidth: 180 }}>
+              <span className="text-xs subtle">考查侧重</span>
+              <select
+                aria-label="考查侧重"
+                className="select select-sm"
+                value={topicFocus}
+                onChange={(e) => setTopicFocus(e.target.value as TopicFocusMode)}
+              >
+                {TOPIC_FOCUS_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="stack-xs" style={{ minWidth: 140 }}>
+              <span className="text-xs subtle">难度梯度</span>
+              <select
+                aria-label="难度梯度"
+                className="select select-sm"
+                value={difficulty}
+                onChange={(e) => setDifficulty(e.target.value as TopicDifficulty)}
+              >
+                {TOPIC_DIFFICULTY_OPTIONS.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="row" style={{ gap: 12, flexWrap: "wrap", alignItems: "center" }}>
+            <div className="row" style={{ gap: 6 }}>
+              <span className="text-xs subtle">题量</span>
+              <Segmented
+                ariaLabel="免笔记出题题量"
+                value={questionCount}
+                onChange={setQuestionCount}
+                items={[
+                  { value: 2, label: "2 题" },
+                  { value: 4, label: "4 题" },
+                  { value: 6, label: "6 题" },
+                ]}
+              />
+            </div>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={includeSubjective}
+                onChange={(e) => setIncludeSubjective(e.target.checked)}
+              />
+              <span className="text-xs">含闭卷主观大题</span>
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={includeObjective}
+                onChange={(e) => setIncludeObjective(e.target.checked)}
+              />
+              <span className="text-xs">含客观选择题</span>
+            </label>
+          </div>
+
+          {studio.aiReady && (
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={userConfirmed}
+                onChange={(e) => setUserConfirmed(e.target.checked)}
+              />
+              <span className="text-xs">
+                我确认本次仅发送已选主题标题与教材口径（不含任何受版权保护题面），同意发起单轮 AI 出题
+              </span>
+            </label>
+          )}
+
+          <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={busy || selectedTopics.length === 0}
+              onClick={() => void runOfflineGenerate()}
+            >
+              {busy ? "正在生成…" : "纯离线立即生成题目与速查卡"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm"
+              disabled={busy || selectedTopics.length === 0}
+              onClick={() => void copyPromptForWebAi()}
+            >
+              <IconNotebook size={14} />
+              复制出题指令去 DeepSeek / 豆包 / Kimi
+            </button>
+            {studio.aiReady && (
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={busy || selectedTopics.length === 0 || !userConfirmed}
+                onClick={() => void runByokGenerate()}
+              >
+                <IconCompass size={14} />
+                一键用 AI 生成笔记与习题
+              </button>
+            )}
+          </div>
+
+          {showPasteImport && (
+            <div className="stack-sm" style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+              <strong className="text-xs">粘贴网页版 AI 生成的结果，自动转成标准化速查卡与可练题库</strong>
+              <textarea
+                id="ai-paste-import"
+                className="textarea"
+                style={{ minHeight: 110 }}
+                value={aiRawOutput}
+                onChange={(e) => setAiRawOutput(e.target.value)}
+                placeholder="把 DeepSeek / 豆包 / Kimi 返回的 JSON 或文字直接粘贴在这里…"
+              />
+              <div className="row" style={{ gap: 8 }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={busy || !aiRawOutput.trim()}
+                  onClick={() => void runImportAiOutput()}
+                >
+                  解析 AI 结果并预览
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowPasteImport(false)}
+                >
+                  收起
+                </button>
+              </div>
+            </div>
+          )}
+
+          {promptText && (
+            <Disclosure summary="查看将发给 AI 的完整出题指令（透明检视）">
+              <pre
+                className="text-xs"
+                style={{
+                  whiteSpace: "pre-wrap",
+                  margin: 0,
+                  maxHeight: 220,
+                  overflowY: "auto",
+                  lineHeight: 1.55,
+                }}
+              >
+                {promptText}
+              </pre>
+            </Disclosure>
+          )}
+        </section>
+      )}
+
+      {/* 模式 A：步骤 1：上传或粘贴个人笔记 */}
+      {sourceMode === "note" && (
+        <section className="surface surface-pad stack" aria-label="步骤一：导入你的笔记">
         <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
           <strong className="text-sm">① 导入你的心理学笔记</strong>
           <div className="row" style={{ gap: 8 }}>
@@ -600,13 +1145,14 @@ export function NoteStudioClient({
           </button>
         </div>
       </section>
+      )}
 
       {/* 步骤 2：预览识别结果、勾选概念与生成方式 */}
-      {extracted.length > 0 && (
-        <section className="surface surface-pad stack" aria-label="步骤二：勾选要练的概念与出题设置">
-          <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
-            <strong className="text-sm">② 勾选本次要生成笔记与习题的概念</strong>
-            <span className="text-xs subtle num">
+      {sourceMode === "note" && extracted.length > 0 && (
+        <section className="section" aria-label="步骤二：勾选要练的概念与出题设置">
+          <div className="section-head">
+            <h2 className="section-title">② 勾选本次要生成笔记与习题的概念</h2>
+            <span className="section-meta">
               已勾选 {selectedTitles.length} / {extracted.length} 个概念
             </span>
           </div>
@@ -647,7 +1193,7 @@ export function NoteStudioClient({
                 { value: "6", label: "6 题" },
               ]}
             />
-            <label className="check-item">
+            <label className="check">
               <input
                 type="checkbox"
                 checked={includeSubjective}
@@ -655,7 +1201,7 @@ export function NoteStudioClient({
               />
               <span className="text-xs">含主观大题 + 采分点</span>
             </label>
-            <label className="check-item">
+            <label className="check">
               <input
                 type="checkbox"
                 checked={includeObjective}
@@ -681,7 +1227,7 @@ export function NoteStudioClient({
           )}
 
           {studio.aiReady && (
-            <label className="check-item">
+            <label className="check">
               <input
                 type="checkbox"
                 checked={userConfirmed}
@@ -781,9 +1327,9 @@ export function NoteStudioClient({
 
       {/* 步骤 3：生成结果预览、覆盖清单与一键入库开练 */}
       {draft && (
-        <section className="surface surface-pad stack" aria-label="步骤三：预览标准化笔记与配套习题">
-          <div className="row-between" style={{ flexWrap: "wrap", gap: 8 }}>
-            <strong className="text-sm">③ 核对覆盖情况与生成结果</strong>
+        <section className="section" aria-label="步骤三：预览标准化笔记与配套习题">
+          <div className="section-head">
+            <h2 className="section-title">③ 核对覆盖情况与生成结果</h2>
             <div className="row" style={{ gap: 6 }}>
               <Tag tone="success">
                 标准化笔记 {draft.standardized_notes.length} 份
@@ -827,6 +1373,51 @@ export function NoteStudioClient({
                 <p key={i}>{g}</p>
               ))}
             </Callout>
+          )}
+
+          {/* 入库前 12 条心理学防幻觉自检闸门 */}
+          {draftGuardAudit && (
+            <div data-testid="note-studio-guard-audit" className="stack-xs">
+              <Callout
+                tone={draftGuardAudit.passed ? "success" : "warn"}
+                title={
+                  draftGuardAudit.passed
+                    ? `入库前防幻觉自检通过 · ${draftGuardAudit.summaryLabel}`
+                    : `入库前拦截到 ${draftGuardAudit.findings.length} 处心理学高危口误，建议先微调再入库`
+                }
+              >
+                {draftGuardAudit.findings.length > 0 ? (
+                  <div className="stack-sm" style={{ marginTop: 6 }}>
+                    {draftGuardAudit.findings.map((f) => (
+                      <div key={f.ruleId} className="stack-xs">
+                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <Tag tone={f.severity === "high" ? "danger" : "warn"}>
+                            {f.ruleId} · {f.discipline}
+                          </Tag>
+                          <strong className="text-xs">{f.title}</strong>
+                        </div>
+                        <span className="text-xs subtle">命中片段：「{f.matchedSnippet}」</span>
+                        <span className="text-xs muted">准确纠偏：{f.correction}</span>
+                      </div>
+                    ))}
+                    <div className="row" style={{ gap: 8, marginTop: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={guardRechecking}
+                        onClick={() => void recheckDraftGuard()}
+                      >
+                        {guardRechecking ? "核查中…" : "重新核查修改后的草稿"}
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-xs muted">
+                    已核查 12 条心理学常见幻觉、小样本伪精确预测与无焦虑底线，可放心保存到个人题库。
+                  </p>
+                )}
+              </Callout>
+            </div>
           )}
 
           {/* 标准化笔记预览（支持入库前微调） */}

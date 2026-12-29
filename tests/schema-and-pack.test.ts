@@ -222,12 +222,12 @@ test("v1 -> v2 lossless database migration preserves notes, attempts & tombstone
   assert.equal(legacy.pragma("user_version", { simple: true }), 0);
   legacy.close();
 
-  // Open via openDatabase() -> must migrate losslessly to v2
+  // Open via openDatabase() -> must migrate losslessly to v3
   const upgraded = openDatabase(dbFile);
   try {
-    assert.equal(upgraded.pragma("user_version", { simple: true }), 2);
+    assert.equal(upgraded.pragma("user_version", { simple: true }), 3);
     const migs = upgraded.prepare("SELECT version FROM schema_migrations ORDER BY version ASC").all() as Array<{ version: number }>;
-    assert.deepEqual(migs.map((m) => m.version), [1, 2]);
+    assert.deepEqual(migs.map((m) => m.version), [1, 2, 3]);
     const notes = upgraded.prepare("SELECT note_id, title FROM user_notes").all() as Array<{ note_id: string; title: string }>;
     assert.equal(notes.length, 1);
     assert.equal(notes[0].note_id, "n-legacy");

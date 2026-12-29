@@ -44,6 +44,23 @@ interface PackItem {
   };
 }
 
+interface OptionalVocabPackSummary {
+  pack_id: string;
+  pack_version: string;
+  title: string;
+  license: string;
+  source_note: string;
+  counts: {
+    total_words: number;
+    syllabus_words: number;
+    cleared_examples: number;
+    redacted_examples: number;
+  };
+  installed: boolean;
+  enabled: boolean;
+  checksum_sha256: string;
+}
+
 interface ByokPreset {
   id: string;
   label: string;
@@ -119,6 +136,8 @@ const RESTORE_LABELS: Record<string, string> = {
   conflicts: "草稿冲突",
   reminders: "采分点提醒",
   settings: "个人偏好",
+  vocab_progress: "英语词卡进度",
+  custom_questions: "自建笔记题",
 };
 
 const SIMPLE_PROVIDER_LABELS: Record<string, string> = {
@@ -133,6 +152,7 @@ const SIMPLE_PROVIDER_LABELS: Record<string, string> = {
 export function ToolsClient({
   initialSection,
   initialPacks,
+  initialOptionalVocabPacks = [],
   initialClockOffset,
   initialByok,
   initialDiagnostics,
@@ -140,6 +160,7 @@ export function ToolsClient({
 }: {
   initialSection: string | null;
   initialPacks: PackItem[];
+  initialOptionalVocabPacks?: OptionalVocabPackSummary[];
   initialClockOffset: number;
   initialByok: ByokStatus;
   initialDiagnostics: DiagnosticsData;
@@ -152,6 +173,10 @@ export function ToolsClient({
       : "packs";
   const [section, setSection] = useState<ToolSection>(validInitSection);
   const [packs, setPacks] = useState<PackItem[]>(initialPacks);
+  const [optionalVocabPacks, setOptionalVocabPacks] = useState<OptionalVocabPackSummary[]>(
+    initialOptionalVocabPacks,
+  );
+  const [vocabBusyId, setVocabBusyId] = useState<string | null>(null);
   const [packImportJson, setPackImportJson] = useState("");
   const [packDiff, setPackDiff] = useState<Record<string, unknown> | null>(null);
   const [clockOffset, setClockOffset] = useState(initialClockOffset);
@@ -183,13 +208,15 @@ export function ToolsClient({
   const toast = useToast();
 
   const loadAll = useCallback(async () => {
-    const [pRes, hRes, bRes, dRes] = await Promise.all([
+    const [pRes, vRes, hRes, bRes, dRes] = await Promise.all([
       fetch("/api/tools/packs", { cache: "no-store" }),
+      fetch("/api/vocab/packs", { cache: "no-store" }),
       fetch("/api/health", { cache: "no-store" }),
       fetch("/api/tools/byok", { cache: "no-store" }),
       fetch("/api/tools/diagnostics", { cache: "no-store" }),
     ]);
     if (pRes.ok) setPacks((await pRes.json()).packs ?? []);
+    if (vRes.ok) setOptionalVocabPacks((await vRes.json()).packs ?? []);
     if (hRes.ok) setClockOffset(Number((await hRes.json()).clockOffsetHours || 0));
     if (bRes.ok) {
       const b = (await bRes.json()) as ByokStatus;
@@ -238,6 +265,38 @@ export function ToolsClient({
       toast.show(`「${title}」已${enabled ? "启用" : "停用"}`);
       await loadAll();
       refreshShell();
+    }
+  }
+
+  async function handleOptionalVocabAction(
+    action: "mount" | "toggle",
+    packId: string,
+    title: string,
+    enabled?: boolean,
+  ) {
+    setVocabBusyId(packId);
+    try {
+      const res = await fetch("/api/vocab/packs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          action === "mount" ? { action: "mount", pack_id: packId } : { action: "toggle", pack_id: packId, enabled },
+        ),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.ok) {
+        toast.show(
+          action === "mount"
+            ? `「${title}」已验签并挂载（共 ${out.wordCount ?? 0} 词）`
+            : `「${title}」已${enabled ? "重新启用" : "停用（词卡进度已保留）"}`,
+        );
+        await loadAll();
+        refreshShell();
+      } else {
+        toast.show(out.error || "操作失败，请稍后重试");
+      }
+    } finally {
+      setVocabBusyId(null);
     }
   }
 
@@ -445,7 +504,7 @@ export function ToolsClient({
                 <h2>题库与资料</h2>
                 <p>在这里启用或更新学科资料包；更新题库绝不会覆盖你自己的笔记、作答记录与掌握进度。</p>
               </div>
-              <button type="button" className="btn btn-primary btn-sm" onClick={() => void scanPacks()}>
+              <button type="button" className="btn btn-sm" onClick={() => void scanPacks()}>
                 <IconRefresh size={14} />
                 刷新本地题库
               </button>
@@ -485,6 +544,64 @@ export function ToolsClient({
                   ))}
               </div>
             </div>
+
+            {optionalVocabPacks.length > 0 && (
+              <div className="stack-xs">
+                <strong className="text-xs subtle">可选扩展包（独立队列 · 不影响专业课掌握度）</strong>
+                <div className="directory-list">
+                  {optionalVocabPacks.map((vp) => (
+                    <div key={vp.pack_id} className="directory-list-row" style={{ alignItems: "flex-start" }}>
+                      <div className="setting-copy">
+                        <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                          <strong>{vp.title}</strong>
+                          <Tag tone="outline">{vp.license}</Tag>
+                          <Tag tone={vp.installed && vp.enabled ? "success" : undefined} dot>
+                            {!vp.installed ? "未挂载" : vp.enabled ? "已挂载" : "已停用"}
+                          </Tag>
+                        </div>
+                        <span>
+                          v{vp.pack_version} · 共 {vp.counts.total_words.toLocaleString()} 词（考纲词{" "}
+                          {vp.counts.syllabus_words.toLocaleString()}）· 原创例句{" "}
+                          {vp.counts.cleared_examples.toLocaleString()} · 清空受限例句{" "}
+                          {vp.counts.redacted_examples.toLocaleString()}
+                        </span>
+                      </div>
+                      <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                        {!vp.installed ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            disabled={vocabBusyId === vp.pack_id}
+                            onClick={() => void handleOptionalVocabAction("mount", vp.pack_id, vp.title)}
+                          >
+                            {vocabBusyId === vp.pack_id ? "验签中…" : "验签并挂载"}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className={vp.enabled ? "btn btn-sm" : "btn btn-soft btn-sm"}
+                              disabled={vocabBusyId === vp.pack_id}
+                              onClick={() =>
+                                void handleOptionalVocabAction("toggle", vp.pack_id, vp.title, !vp.enabled)
+                              }
+                            >
+                              {vp.enabled ? "停用" : "重新启用"}
+                            </button>
+                            {vp.enabled && (
+                              <Link href="/vocab" className="btn btn-sm">
+                                打开英语词卡
+                                <IconArrowRight size={14} />
+                              </Link>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {(() => {
               const customPack = packs.find((p) => p.pack_id === "user-notes-custom");

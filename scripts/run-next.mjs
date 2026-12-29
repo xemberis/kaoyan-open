@@ -22,4 +22,4 @@ const res = spawnSync(process.execPath, [nextBin, ...args], {
   },
   stdio: "inherit",
 });
-process.exit(res.status ?? 0);
+process.exit(res.status ?? 1);

@@ -22,6 +22,7 @@ import {
   IconAlert,
   IconArrowRight,
   IconCalendar,
+  IconCheck,
   IconCheckCircle,
   IconClock,
   IconClose,
@@ -49,6 +50,8 @@ interface ScheduleItem {
 interface LedgerRow {
   concept_id: string;
   concept_title?: string;
+  pack_id?: string;
+  pack_title?: string;
   stable_point_id: string;
   knowledge_version: string;
   effective_n: number;
@@ -93,12 +96,22 @@ interface ConflictItem {
 
 interface ModuleDistItem {
   concept_id: string;
+  pack_id?: string;
+  pack_title?: string;
   chapter: string;
   title: string;
   importance_level: string;
   practicedPoints: number;
   avgM: number | null;
   recoveredCount: number;
+}
+
+interface ReviewPackSummary {
+  pack_id: string;
+  title: string;
+  totalConcepts: number;
+  practicedConcepts: number;
+  recoveredPoints: number;
 }
 
 interface RhythmDay {
@@ -112,6 +125,8 @@ interface WrongBookItem {
   title: string;
   concept_id: string;
   concept_title: string;
+  pack_id?: string;
+  pack_title?: string;
   question_id: string;
   verdict: string;
   error_tag: string | null;
@@ -123,9 +138,43 @@ interface WrongBookItem {
   submitted_at: number;
 }
 
+interface AiGuardFinding {
+  ruleId: string;
+  discipline: string;
+  severity: "high" | "medium";
+  title: string;
+  matchedSnippet: string;
+  correction: string;
+}
+
+interface AiGuardAuditResult {
+  passed: boolean;
+  guardVersion: string;
+  totalRulesChecked: number;
+  findings: AiGuardFinding[];
+  summaryLabel: string;
+}
+
+interface AiReadinessData {
+  schemaVersion: string;
+  readOnlyMode: boolean;
+  ledgerWriteAllowed: boolean;
+  officialExamCiBlocked: boolean;
+  degradationTier: "T0" | "T1" | "T2";
+  tierLabel: string;
+  evidenceThresholdMet: boolean;
+  validSubjectiveAttempts: number;
+  distinctConceptCount: number;
+  unobservedConceptCount: number;
+  disabledModules: Array<{ module: string; label: string; reason: string }>;
+  statusSummary: string;
+  guardrailsBlock: string;
+}
+
 interface ReviewData {
   now: number;
   clockOffsetHours: number;
+  packs?: ReviewPackSummary[];
   evidenceSchedules: ScheduleItem[];
   selfReviewSchedules: ScheduleItem[];
   ledger: LedgerRow[];
@@ -154,6 +203,7 @@ interface ReviewData {
   errorTagDistribution?: Array<{ tag: string; count: number }>;
   conflicts: ConflictItem[];
   aiDigest?: string;
+  aiReadiness?: AiReadinessData;
 }
 
 interface PointHistoryData {
@@ -226,6 +276,7 @@ export function ReviewClient({
   initialTab?: ReviewTab;
 }) {
   const [tab, setTab] = useState<ReviewTab>(initialTab);
+  const [packFilter, setPackFilter] = useState<string>("all");
   const [data, setData] = useState<ReviewData>(initialData);
   const [busy, setBusy] = useState(false);
   const [drawerPoint, setDrawerPoint] = useState<{
@@ -248,7 +299,11 @@ export function ReviewClient({
   const [aiBusy, setAiBusy] = useState(false);
   const [aiCopied, setAiCopied] = useState(false);
   const [aiOutput, setAiOutput] = useState<string | null>(null);
+  const [aiGuardAudit, setAiGuardAudit] = useState<AiGuardAuditResult | null>(null);
   const [aiNotice, setAiNotice] = useState<string | null>(null);
+  const [offlineCheckInput, setOfflineCheckInput] = useState("");
+  const [offlineCheckBusy, setOfflineCheckBusy] = useState(false);
+  const [offlineCheckAudit, setOfflineCheckAudit] = useState<AiGuardAuditResult | null>(null);
 
   // Wrong-question & error-cause book filters + inline reminder editor
   const [wbTagFilter, setWbTagFilter] = useState<string>("all");
@@ -283,7 +338,9 @@ export function ReviewClient({
 
   const currentAiTemplate =
     AI_TEMPLATES.find((t) => t.id === aiTemplateId) ?? AI_TEMPLATES[0];
-  const fullAiPrompt = `${currentAiTemplate.instruction}\n\n${aiInput}`;
+  const fullAiPrompt = data.aiReadiness?.guardrailsBlock
+    ? `${currentAiTemplate.instruction}\n\n${data.aiReadiness.guardrailsBlock}\n\n${aiInput}`
+    : `${currentAiTemplate.instruction}\n\n${aiInput}`;
 
   async function copyAiPrompt() {
     try {
@@ -325,6 +382,7 @@ export function ReviewClient({
     setAiBusy(true);
     setAiNotice(null);
     setAiOutput(null);
+    setAiGuardAudit(null);
     try {
       const res = await fetch("/api/tools/byok", {
         method: "POST",
@@ -340,7 +398,8 @@ export function ReviewClient({
       const out = await res.json();
       if (out.executed && typeof out.outputText === "string") {
         setAiOutput(out.outputText);
-        toast.show("AI 精细分析已完成");
+        setAiGuardAudit(out.guardAudit ?? null);
+        toast.show("AI 精细分析已完成，并自动通过本地防幻觉核查");
       } else {
         const reason = Array.isArray(out.reasons) && out.reasons.length > 0
           ? out.reasons.join("；")
@@ -349,6 +408,26 @@ export function ReviewClient({
       }
     } finally {
       setAiBusy(false);
+    }
+  }
+
+  async function runOfflineGuardAudit() {
+    if (!offlineCheckInput.trim()) return;
+    setOfflineCheckBusy(true);
+    try {
+      const res = await fetch("/api/review/audit-ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: offlineCheckInput }),
+      });
+      const out = await res.json().catch(() => ({}));
+      if (res.ok && out.audit) {
+        setOfflineCheckAudit(out.audit as AiGuardAuditResult);
+      } else {
+        toast.show(out.error || "核查失败，请检查输入内容");
+      }
+    } finally {
+      setOfflineCheckBusy(false);
     }
   }
 
@@ -449,8 +528,53 @@ export function ReviewClient({
   }
 
   const wr = data.weeklyReport;
+  const reviewPacks = data.packs ?? [];
+  const activePackMeta =
+    packFilter !== "all" ? reviewPacks.find((p) => p.pack_id === packFilter) ?? null : null;
+  const packConceptSet =
+    packFilter !== "all"
+      ? new Set(
+          (data.moduleDistribution ?? [])
+            .filter((m) => m.pack_id === packFilter)
+            .map((m) => m.concept_id),
+        )
+      : null;
+
+  const filteredModules = packConceptSet
+    ? (data.moduleDistribution ?? []).filter((m) => m.pack_id === packFilter)
+    : data.moduleDistribution ?? [];
+  const filteredLedger = packConceptSet
+    ? data.ledger.filter((l) => l.pack_id === packFilter || packConceptSet.has(l.concept_id))
+    : data.ledger;
+  const filteredEvidence = packConceptSet
+    ? data.evidenceSchedules.filter((s) => packConceptSet.has(s.concept_id))
+    : data.evidenceSchedules;
+  const filteredSelfReview = packConceptSet
+    ? data.selfReviewSchedules.filter((s) => packConceptSet.has(s.concept_id))
+    : data.selfReviewSchedules;
+  const filteredWrongBook = packConceptSet
+    ? (data.wrongBookItems ?? []).filter(
+        (w) => w.pack_id === packFilter || packConceptSet.has(w.concept_id),
+      )
+    : data.wrongBookItems ?? [];
+  const filteredChecklist = packConceptSet
+    ? {
+        rewriteAgain: data.checklist.rewriteAgain.filter(
+          (i) => !i.concept_id || packConceptSet.has(i.concept_id),
+        ),
+        quickGlance: data.checklist.quickGlance.filter(
+          (i) => !i.concept_id || packConceptSet.has(i.concept_id),
+        ),
+        deferrable: data.checklist.deferrable.filter(
+          (i) => !i.concept_id || packConceptSet.has(i.concept_id),
+        ),
+      }
+    : data.checklist;
+
   const checklistCount =
-    data.checklist.rewriteAgain.length + data.checklist.quickGlance.length + data.checklist.deferrable.length;
+    filteredChecklist.rewriteAgain.length +
+    filteredChecklist.quickGlance.length +
+    filteredChecklist.deferrable.length;
   const activeDaysCount = (data.rhythm14Days ?? []).filter((d) => d.attempts > 0 || d.minutes > 0).length;
 
   return (
@@ -550,16 +674,41 @@ export function ReviewClient({
               id: "queues",
               label: "复测与复习",
               badge:
-                data.evidenceSchedules.length +
-                data.selfReviewSchedules.length +
+                filteredEvidence.length +
+                filteredSelfReview.length +
                 (data.pendingItems?.length ?? 0),
             },
-            { id: "wrongbook", label: "错题与失因本", badge: (data.wrongBookItems ?? []).length },
-            { id: "ledger", label: "掌握账本", badge: data.ledger.length },
+            { id: "wrongbook", label: "错题与失因本", badge: filteredWrongBook.length },
+            { id: "ledger", label: "掌握账本", badge: filteredLedger.length },
             { id: "checklist", label: "考前清单", badge: checklistCount },
             { id: "ai", label: "AI 精细分析" },
           ]}
         />
+
+        {reviewPacks.length > 1 && (
+          <div className="pack-filter-bar" role="group" aria-label="按内容包筛选复盘">
+            <span className="text-xs subtle">专题筛选：</span>
+            <button
+              type="button"
+              className="tag-pill"
+              aria-pressed={packFilter === "all"}
+              onClick={() => setPackFilter("all")}
+            >
+              全部专题（{(data.moduleDistribution ?? []).length} 节）
+            </button>
+            {reviewPacks.map((pk) => (
+              <button
+                key={pk.pack_id}
+                type="button"
+                className="tag-pill"
+                aria-pressed={packFilter === pk.pack_id}
+                onClick={() => setPackFilter(pk.pack_id)}
+              >
+                {pk.title}（{pk.practicedConcepts}/{pk.totalConcepts}）
+              </button>
+            ))}
+          </div>
+        )}
 
         {tab === "queues" && (
           <div className="stack" role="tabpanel" aria-label="复测与复习">
@@ -632,9 +781,10 @@ export function ReviewClient({
               </Section>
             )}
 
-            <div className="split-2">
-            <Section title="换题复测" meta={`${data.evidenceSchedules.length} 项 · 第 6–9 天窗口`}>
-              {data.evidenceSchedules.length === 0 ? (
+            <div className="review-queues-grid">
+            <div className="review-queues-col">
+            <Section title="换题复测" meta={`${filteredEvidence.length} 项 · 第 6–9 天窗口`}>
+              {filteredEvidence.length === 0 ? (
                 <EmptyState
                   art="calendar"
                   title="暂无换题复测"
@@ -648,7 +798,7 @@ export function ReviewClient({
                 />
               ) : (
                 <div className="list">
-                  {data.evidenceSchedules.map((s) => {
+                  {filteredEvidence.map((s) => {
                     const ws = WINDOW_STATE[s.window_state] ?? WINDOW_STATE.locked_early;
                     return (
                       <div key={s.schedule_id} className="list-row" style={{ alignItems: "flex-start" }}>
@@ -679,9 +829,11 @@ export function ReviewClient({
                 </div>
               )}
             </Section>
+            </div>
 
-            <Section title="自主复习" meta={`${data.selfReviewSchedules.length} 项 · 我标记的薄弱点`}>
-              {data.selfReviewSchedules.length === 0 ? (
+            <div className="review-queues-col">
+            <Section title="自主复习" meta={`${filteredSelfReview.length} 项 · 我标记的薄弱点`}>
+              {filteredSelfReview.length === 0 ? (
                 <EmptyState
                   art="tray"
                   title="暂无自主复习"
@@ -689,7 +841,7 @@ export function ReviewClient({
                 />
               ) : (
                 <div className="list">
-                  {data.selfReviewSchedules.map((s) => (
+                  {filteredSelfReview.map((s) => (
                     <div key={s.schedule_id} className="list-row">
                       <div className="grow stack-sm">
                         <strong className="text-sm">{pointLabel(s.stable_point_id, pointTitles)}</strong>
@@ -703,6 +855,7 @@ export function ReviewClient({
                 </div>
               )}
             </Section>
+            </div>
             </div>
           </div>
         )}
@@ -754,7 +907,7 @@ export function ReviewClient({
             </div>
 
             {(() => {
-              const items = (data.wrongBookItems ?? []).filter((it) => {
+              const items = filteredWrongBook.filter((it) => {
                 if (wbTagFilter !== "all" && it.error_tag !== wbTagFilter) return false;
                 if (wbQuery.trim()) {
                   const q = wbQuery.trim().toLowerCase();
@@ -872,14 +1025,14 @@ export function ReviewClient({
 
         {tab === "ledger" && (
           <div className="stack" role="tabpanel" aria-label="掌握账本">
-            {/* 8 模块掌握分布条（按章节自然序，与下方账本表统一使用「遗漏度 M · 越短越稳」） */}
-            {(data.moduleDistribution ?? []).length > 0 && (
+            {/* 模块掌握分布条（按包与章节自然序，与下方账本表统一使用「遗漏度 M · 越短越稳」） */}
+            {filteredModules.length > 0 && (
               <Section
-                title="本章 8 大模块掌握分布"
+                title={`${activePackMeta ? `${activePackMeta.title} · ` : ""}各模块掌握分布（共 ${filteredModules.length} 个考点）`}
                 meta="与下方账本口径一致：展示平均遗漏程度 M（条越短越稳，0.00 为稳固）"
               >
                 <div className="module-bars">
-                  {data.moduleDistribution.map((mod) => {
+                  {filteredModules.map((mod) => {
                     const chMatch = mod.chapter.match(/第\s*(\d+)\s*节/);
                     const chLabel = chMatch ? `第 ${chMatch[1]} 节` : mod.chapter;
                     const statusTag =
@@ -891,7 +1044,11 @@ export function ReviewClient({
                     return (
                       <div key={mod.concept_id} className="module-bar-item">
                         <div className="row-between" style={{ gap: 6 }}>
-                          <span className="text-xs subtle">{chLabel}</span>
+                          <span className="text-xs subtle">
+                            {reviewPacks.length > 1 && packFilter === "all" && mod.pack_title
+                              ? `${mod.pack_title} · ${chLabel}`
+                              : chLabel}
+                          </span>
                           <Tag tone={statusTag.tone}>{statusTag.label}</Tag>
                         </div>
                         <strong className="text-xs" style={{ lineHeight: 1.45 }}>
@@ -908,7 +1065,7 @@ export function ReviewClient({
               </Section>
             )}
 
-            {data.ledger.length === 0 ? (
+            {filteredLedger.length === 0 ? (
               <EmptyState
                 art="ledger"
                 title="还没有核定过的作答"
@@ -928,7 +1085,7 @@ export function ReviewClient({
                     </tr>
                   </thead>
                   <tbody>
-                    {data.ledger.map((l) => (
+                    {filteredLedger.map((l) => (
                       <tr
                         key={`${l.concept_id}-${l.stable_point_id}-${l.knowledge_version}`}
                         className="ledger-row-btn"
@@ -1047,7 +1204,14 @@ export function ReviewClient({
               <span className="text-sm subtle">
                 按重要程度与未补回状态自动分三栏，可直接导出为专属 A4 止血题册。
               </span>
-              <Link href="/practice/print?filter=rewrite" className="btn btn-primary btn-sm">
+              <Link
+                href={
+                  packFilter !== "all"
+                    ? `/practice/print?filter=rewrite&pack_id=${encodeURIComponent(packFilter)}`
+                    : "/practice/print?filter=rewrite"
+                }
+                className="btn btn-primary btn-sm"
+              >
                 <IconPrinter size={14} />
                 生成专属 A4 止血题册
               </Link>
@@ -1060,7 +1224,7 @@ export function ReviewClient({
                   { key: "deferrable", title: "可暂缓", hint: "拓展要点，时间紧可放", tone: "var(--ink-3)" },
                 ] as const
               ).map((col) => {
-                const items = data.checklist[col.key];
+                const items = filteredChecklist[col.key];
                 return (
                   <Section
                     key={col.key}
@@ -1105,6 +1269,35 @@ export function ReviewClient({
 
         {tab === "ai" && (
           <div className="stack" role="tabpanel" aria-label="手动 AI 精细分析">
+            {data.aiReadiness && (
+              <div className="surface surface-pad stack-sm" data-testid="ai-readiness-strip">
+                <div className="row-between" style={{ gap: 8, flexWrap: "wrap" }}>
+                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                    <Tag tone="success" dot>
+                      严格只读 · 绝不改写掌握账本
+                    </Tag>
+                    <Tag tone="primary">{data.aiReadiness.tierLabel}</Tag>
+                    <Tag tone="outline">小样本禁出 95% 置信区间</Tag>
+                  </div>
+                  <span className="text-xs subtle num">
+                    有效独答 {data.aiReadiness.validSubjectiveAttempts} 次 · 覆盖{" "}
+                    {data.aiReadiness.distinctConceptCount} 考点 · 未测{" "}
+                    {data.aiReadiness.unobservedConceptCount} 考点不判薄弱
+                  </span>
+                </div>
+                <p className="text-xs muted">{data.aiReadiness.statusSummary}</p>
+                {data.aiReadiness.disabledModules.length > 0 && (
+                  <div className="stack-xs">
+                    {data.aiReadiness.disabledModules.map((dm) => (
+                      <p key={dm.module} className="text-xs subtle">
+                        · 已自动关闭「{dm.label}」：{dm.reason}
+                      </p>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div className="surface surface-pad stack">
               <div className="row-between" style={{ alignItems: "flex-start" }}>
                 <div className="stack-sm">
@@ -1172,7 +1365,14 @@ export function ReviewClient({
                   disabled={!aiInput.trim()}
                   onClick={() => void copyAiPrompt()}
                 >
-                  {aiCopied ? "已复制 ✓" : "一键复制给 DeepSeek / 豆包 / Kimi 分析"}
+                  {aiCopied ? (
+                    <>
+                      <IconCheck size={13} />
+                      已复制
+                    </>
+                  ) : (
+                    "一键复制给 DeepSeek / 豆包 / Kimi 分析"
+                  )}
                 </button>
                 <button
                   type="button"
@@ -1196,7 +1396,7 @@ export function ReviewClient({
               {aiNotice && <Callout tone="warn">{aiNotice}</Callout>}
 
               {aiOutput && (
-                <div className="surface surface-pad stack-sm" style={{ background: "var(--sunken)" }}>
+                <div className="gen-card stack-sm">
                   <div className="row-between">
                     <strong className="text-sm">AI 精细分析结论</strong>
                     <button
@@ -1207,6 +1407,25 @@ export function ReviewClient({
                       一键存为本机笔记
                     </button>
                   </div>
+                  {aiGuardAudit && (
+                    <Callout
+                      tone={aiGuardAudit.passed ? "success" : "warn"}
+                      title={aiGuardAudit.summaryLabel}
+                    >
+                      {aiGuardAudit.findings.length > 0 && (
+                        <div className="stack-xs" style={{ marginTop: 6 }}>
+                          {aiGuardAudit.findings.map((f) => (
+                            <div key={f.ruleId} className="stack-xs">
+                              <strong className="text-xs">
+                                [{f.ruleId} · {f.discipline}] {f.title}（命中：「{f.matchedSnippet}」）
+                              </strong>
+                              <span className="text-xs muted">准确纠偏：{f.correction}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </Callout>
+                  )}
                   <pre className="code" style={{ whiteSpace: "pre-wrap", background: "var(--surface)" }}>
                     {aiOutput}
                   </pre>
@@ -1218,6 +1437,74 @@ export function ReviewClient({
                   {fullAiPrompt}
                 </pre>
               </Disclosure>
+            </div>
+
+            <div className="surface surface-pad stack" data-testid="offline-ai-guard-box">
+              <div className="stack-xs">
+                <strong className="text-sm">外部 AI 回复防幻觉体检（纯本机离线 · 12 条心理学高危口误核查）</strong>
+                <span className="text-xs subtle">
+                  把 DeepSeek / 豆包 / Kimi 等外部工具生成的心理学解析或记忆口诀粘贴到这里，本机即时拦截「区分效度低」「ABBA 混用」「增大样本量同降 α 与 β」及小样本伪精确预测等常见口误。
+                </span>
+              </div>
+              <textarea
+                className="textarea"
+                aria-label="粘贴外部 AI 回复进行防幻觉核查"
+                style={{ minHeight: 110 }}
+                value={offlineCheckInput}
+                onChange={(e) => setOfflineCheckInput(e.target.value)}
+                placeholder="粘贴外部 AI 给你的心理学纠偏、记忆口诀或分数预测…"
+              />
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={offlineCheckBusy || !offlineCheckInput.trim()}
+                  onClick={() => void runOfflineGuardAudit()}
+                >
+                  {offlineCheckBusy ? "核查中…" : "运行 12 条防幻觉核查"}
+                </button>
+                {offlineCheckInput && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => {
+                      setOfflineCheckInput("");
+                      setOfflineCheckAudit(null);
+                    }}
+                  >
+                    清空
+                  </button>
+                )}
+              </div>
+              {offlineCheckAudit && (
+                <div data-testid="offline-ai-guard-result" className="stack-sm">
+                  <Callout
+                    tone={offlineCheckAudit.passed ? "success" : "warn"}
+                    title={offlineCheckAudit.summaryLabel}
+                  >
+                    {offlineCheckAudit.findings.length > 0 ? (
+                      <div className="stack-sm" style={{ marginTop: 6 }}>
+                        {offlineCheckAudit.findings.map((f) => (
+                          <div key={f.ruleId} className="stack-xs">
+                            <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
+                              <Tag tone={f.severity === "high" ? "danger" : "warn"}>
+                                {f.ruleId} · {f.discipline}
+                              </Tag>
+                              <strong className="text-xs">{f.title}</strong>
+                            </div>
+                            <span className="text-xs subtle">命中片段：「{f.matchedSnippet}」</span>
+                            <span className="text-xs muted">准确纠偏：{f.correction}</span>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-xs muted">
+                        未检测到 12 条心理学高危幻觉、伪精确 95% 置信区间或焦虑夸大表述。
+                      </p>
+                    )}
+                  </Callout>
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -1283,16 +1570,16 @@ export function ReviewClient({
                 </Section>
 
                 <Section title="历史原答与修订记录（可复核改判）">
-                  <div className="stack-sm">
+                  <div className="directory-list">
                     {history.judgments.map((j) => (
-                      <div key={j.judgment_id} className="surface surface-pad stack-sm">
+                      <div key={j.judgment_id} className="directory-list-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
                         <div className="row-between">
                           <Tag tone={j.verdict === "hit" ? "success" : j.verdict === "missed" ? "warn" : undefined}>
                             {j.verdict === "hit" ? "命中" : j.verdict === "missed" ? "遗漏" : "待核"}
                           </Tag>
                           <span className="text-xs subtle num">{fmtDateTime(j.submitted_at)}</span>
                         </div>
-                        <p className="text-sm">{j.answer_excerpt || j.answer_text}</p>
+                        <p className="text-sm" style={{ overflowWrap: "anywhere" }}>{j.answer_excerpt || j.answer_text}</p>
                         {j.reason_note && <p className="text-xs subtle">备注：{j.reason_note}</p>}
                         <div className="row">
                           <button

@@ -37,14 +37,22 @@ export function getTodaySnapshot(db: Database.Database, userAlias = DEFAULT_USER
 
   const concepts = db
     .prepare(
-      `SELECT c.* FROM concepts c
+      `SELECT c.*, p.title AS pack_title FROM concepts c
        JOIN content_packs p ON p.pack_id = c.pack_id
        WHERE p.enabled = 1 ORDER BY c.importance_weight DESC, c.concept_id ASC`,
     )
     .all() as Array<Record<string, unknown>>;
 
   const conceptMap = new Map<string, Record<string, unknown>>();
-  for (const c of concepts) conceptMap.set(String(c.concept_id), c);
+  const conceptPackMap: Record<string, { pack_id: string; pack_title: string }> = {};
+  for (const c of concepts) {
+    const cid = String(c.concept_id);
+    conceptMap.set(cid, c);
+    conceptPackMap[cid] = {
+      pack_id: String(c.pack_id),
+      pack_title: String(c.pack_title ?? c.pack_id),
+    };
+  }
 
   const visibleQuestions = listVisibleQuestions(db, {
     userAlias,
@@ -195,6 +203,22 @@ export function getTodaySnapshot(db: Database.Database, userAlias = DEFAULT_USER
   const recoveredPoints = ledgerRows.filter((l) => Number(l.recovered_count) > 0).length;
   const totalEffectivePoints = ledgerRows.filter((l) => Number(l.effective_n) > 0).length;
 
+  const packBreakdown = enabledPacks.map((p) => {
+    const pConcepts = concepts.filter((c) => String(c.pack_id) === p.pack_id);
+    const pConceptIdSet = new Set(pConcepts.map((c) => String(c.concept_id)));
+    const pPracticed = pConcepts.filter((c) => practicedConceptIds.has(String(c.concept_id))).length;
+    const pRecovered = ledgerRows.filter(
+      (l) => pConceptIdSet.has(String(l.concept_id)) && Number(l.recovered_count) > 0,
+    ).length;
+    return {
+      pack_id: p.pack_id,
+      title: p.title,
+      totalConcepts: pConcepts.length,
+      practicedConcepts: pPracticed,
+      recoveredPoints: pRecovered,
+    };
+  });
+
   return {
     now: clock.now,
     clockOffsetHours: clock.clockOffsetHours,
@@ -215,6 +239,8 @@ export function getTodaySnapshot(db: Database.Database, userAlias = DEFAULT_USER
       totalEffectivePoints,
       recoveredPoints,
     },
+    packBreakdown,
+    conceptPackMap,
     backupHealth: (() => {
       const attemptCnt = Number(
         (

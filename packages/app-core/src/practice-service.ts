@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   deleteAttemptDraft,
   getAttemptDraft,
+  isQuestionVisibleToUser,
   listPointReminders,
   listVisibleQuestions,
   recordPracticeAttempt,
@@ -19,6 +20,7 @@ import {
 } from "@kaoyan-open/scheduler-engine";
 import {
   DEFAULT_USER_ALIAS,
+  comparePackChapterOrder,
   getAppSettings,
   getEffectiveNow,
   scheduleNextForMissedPoint,
@@ -47,15 +49,18 @@ export function getPracticeSnapshot(
       .prepare("SELECT * FROM retest_schedules WHERE schedule_id = ? AND user_alias = ?")
       .get(options.scheduleId, userAlias) as Record<string, unknown> | undefined;
     if (sched) {
-      activeSchedule = sched;
-      if (sched.sealed_question_id) {
-        const unlocked = clock.now >= Number(sched.window_start_at);
-        if (unlocked) {
-          const sealed = visible.find(
-            (q) => q.question_id === String(sched.sealed_question_id),
-          );
-          if (sealed) selected = sealed;
-        }
+      const unlocked = clock.now >= Number(sched.window_start_at);
+      activeSchedule = {
+        ...sched,
+        unlocked,
+        sealed_question_id: unlocked ? sched.sealed_question_id : null,
+        exposure_log_json: unlocked ? sched.exposure_log_json : "[]",
+      };
+      if (sched.sealed_question_id && unlocked) {
+        const sealed = visible.find(
+          (q) => q.question_id === String(sched.sealed_question_id),
+        );
+        if (sealed) selected = sealed;
       }
     }
   }
@@ -123,17 +128,27 @@ export function getPracticeSnapshot(
       .all(userAlias) as Array<{ question_id: string }>
   ).map((r) => r.question_id);
 
-  // Load objective multiple-choice questions sorted in natural textbook chapter order
+  // Load ONLY visible objective multiple-choice questions sorted in natural textbook chapter order
   const rawObjRows = db
     .prepare(
-      `SELECT q.question_id, q.pack_id, q.concept_id, q.stem, q.options_json,
+      `SELECT q.question_id, q.pack_id, p.title AS pack_title, p.demo_placeholder, q.concept_id, q.stem, q.options_json,
               q.correct_option, q.reference_answer, c.chapter, c.title AS concept_title
        FROM question_items q
        JOIN concepts c ON c.concept_id = q.concept_id
        JOIN content_packs p ON p.pack_id = q.pack_id
-       WHERE p.enabled = 1 AND q.status = 'active' AND q.question_type = 'objective'`,
+       WHERE p.enabled = 1 AND q.status = 'active' AND q.question_type = 'objective'
+         AND (
+           q.role != 'sealed_variant'
+           OR EXISTS (
+             SELECT 1 FROM retest_schedules rs
+             WHERE rs.user_alias = ?
+               AND rs.sealed_question_id = q.question_id
+               AND rs.status IN ('scheduled', 'dispatched', 'completed')
+               AND rs.window_start_at <= ?
+           )
+         )`,
     )
-    .all() as Array<Record<string, unknown>>;
+    .all(userAlias, clock.now) as Array<Record<string, unknown>>;
 
   const objWrongRows = db
     .prepare(
@@ -155,15 +170,38 @@ export function getPracticeSnapshot(
 
   const conceptMetaRows = db
     .prepare(
-      `SELECT c.concept_id, c.chapter, c.title
+      `SELECT c.concept_id, c.chapter, c.title, c.pack_id, p.title AS pack_title, p.demo_placeholder
        FROM concepts c
        JOIN content_packs p ON p.pack_id = c.pack_id
        WHERE p.enabled = 1`,
     )
-    .all() as Array<{ concept_id: string; chapter: string; title: string }>;
+    .all() as Array<{
+    concept_id: string;
+    chapter: string;
+    title: string;
+    pack_id: string;
+    pack_title: string;
+    demo_placeholder: number;
+  }>;
   const conceptMetaMap = new Map(
-    conceptMetaRows.map((c) => [c.concept_id, { chapter: c.chapter, title: c.title }]),
+    conceptMetaRows.map((c) => [
+      c.concept_id,
+      {
+        chapter: c.chapter,
+        title: c.title,
+        pack_id: c.pack_id,
+        pack_title: c.pack_title,
+        demo_placeholder: Boolean(c.demo_placeholder),
+      },
+    ]),
   );
+
+  const enabledPackRows = db
+    .prepare(
+      "SELECT pack_id, title, demo_placeholder FROM content_packs WHERE enabled = 1 ORDER BY demo_placeholder ASC, pack_id ASC",
+    )
+    .all() as Array<{ pack_id: string; title: string; demo_placeholder: number }>;
+  const packTitleMap = new Map(enabledPackRows.map((p) => [p.pack_id, p.title]));
 
   const latestDraftRow = db
     .prepare(
@@ -172,21 +210,29 @@ export function getPracticeSnapshot(
        JOIN question_items q ON q.question_id = d.question_id
        JOIN content_packs p ON p.pack_id = q.pack_id
        WHERE d.user_alias = ? AND p.enabled = 1 AND LENGTH(TRIM(d.answer_text)) > 0
+         AND (
+           q.role != 'sealed_variant'
+           OR EXISTS (
+             SELECT 1 FROM retest_schedules rs
+             WHERE rs.user_alias = ?
+               AND rs.sealed_question_id = q.question_id
+               AND rs.window_start_at <= ?
+               AND rs.status IN ('scheduled', 'dispatched', 'completed')
+           )
+         )
        ORDER BY d.updated_at DESC
        LIMIT 1`,
     )
-    .get(userAlias) as
+    .get(userAlias, userAlias, clock.now) as
     | { question_id: string; answer_text: string; updated_at: number; stem: string }
     | undefined;
 
-  const chapterNum = (ch: string) => {
-    const m = ch.match(/第\s*(\d+)/);
-    return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
-  };
   const objectiveQuestions = rawObjRows
     .map((r) => ({
       question_id: String(r.question_id),
       pack_id: String(r.pack_id),
+      pack_title: String(r.pack_title ?? packTitleMap.get(String(r.pack_id)) ?? r.pack_id),
+      demo_placeholder: Boolean(r.demo_placeholder),
       concept_id: String(r.concept_id),
       chapter: String(r.chapter),
       concept_title: String(r.concept_title),
@@ -197,19 +243,22 @@ export function getPracticeSnapshot(
       wrong_count: wrongCountByQ.get(String(r.question_id)) ?? 0,
       is_user_generated: String(r.pack_id) === "user-notes-custom",
     }))
-    .sort((a, b) => {
-      const ca = chapterNum(a.chapter);
-      const cb = chapterNum(b.chapter);
-      return ca !== cb ? ca - cb : a.question_id.localeCompare(b.question_id);
-    });
+    .sort((a, b) =>
+      comparePackChapterOrder(
+        { pack_id: a.pack_id, chapter: a.chapter, id: a.question_id, demo_placeholder: a.demo_placeholder },
+        { pack_id: b.pack_id, chapter: b.chapter, id: b.question_id, demo_placeholder: b.demo_placeholder },
+      ),
+    )
+    .map(({ demo_placeholder: _dp, ...rest }) => rest);
 
-  return {
-    now: clock.now,
-    questions: visible.map((q) => {
+  const formattedQuestions = visible
+    .map((q) => {
       const meta = conceptMetaMap.get(q.concept_id);
       return {
         question_id: q.question_id,
         pack_id: q.pack_id,
+        pack_title: meta?.pack_title ?? packTitleMap.get(q.pack_id) ?? q.pack_id,
+        demo_placeholder: meta?.demo_placeholder ?? false,
         concept_id: q.concept_id,
         chapter: meta?.chapter ?? "综合章节",
         concept_title: meta?.title ?? "",
@@ -221,7 +270,27 @@ export function getPracticeSnapshot(
         stem: q.stem,
         outline_hints: q.outline_hints,
       };
-    }),
+    })
+    .sort((a, b) =>
+      comparePackChapterOrder(
+        { pack_id: a.pack_id, chapter: a.chapter, id: a.question_id, demo_placeholder: a.demo_placeholder },
+        { pack_id: b.pack_id, chapter: b.chapter, id: b.question_id, demo_placeholder: b.demo_placeholder },
+      ),
+    )
+    .map(({ demo_placeholder: _dp, ...rest }) => rest);
+
+  const packs = enabledPackRows.map((p) => ({
+    pack_id: p.pack_id,
+    title: p.title,
+    is_user_generated: p.pack_id === "user-notes-custom",
+    subjective_count: formattedQuestions.filter((q) => q.pack_id === p.pack_id).length,
+    objective_count: objectiveQuestions.filter((q) => q.pack_id === p.pack_id).length,
+  }));
+
+  return {
+    now: clock.now,
+    packs,
+    questions: formattedQuestions,
     practicedQuestionIds,
     latestDraft: latestDraftRow
       ? {
@@ -270,10 +339,13 @@ export function submitObjectiveAnswer(
       }
     | undefined;
   if (!q) return null;
+  if (!isQuestionVisibleToUser(db, input.question_id, userAlias, clock.now)) {
+    throw new Error("该密封复测题尚未到达开放窗口，禁止提前查看或提交");
+  }
 
   const picked = input.picked_option.trim().toUpperCase().slice(0, 1);
-  const correct = picked === q.correct_option.trim().toUpperCase();
-  const eventSource = correct ? "vocab_card_review" : "objective_distractor";
+  const correct = picked === q.correct_option.trim().toUpperCase().slice(0, 1);
+  const eventSource = correct ? "objective_correct" : "objective_distractor";
 
   db.prepare(
     `INSERT INTO stage_events (
@@ -326,6 +398,9 @@ export function saveDraftForQuestion(
   userAlias = DEFAULT_USER_ALIAS,
 ) {
   const clock = getEffectiveNow(db);
+  if (!isQuestionVisibleToUser(db, input.question_id, userAlias, clock.now)) {
+    throw new Error("该密封变式尚未解锁，无法保存草稿");
+  }
   return saveAttemptDraft(db, {
     user_alias: userAlias,
     question_id: input.question_id,

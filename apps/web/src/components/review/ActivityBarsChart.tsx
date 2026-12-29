@@ -9,6 +9,7 @@ export interface RhythmDayPoint {
 export function ActivityBarsChart({ days }: { days: RhythmDayPoint[] }) {
   const list = days.slice(-14);
   if (list.length === 0) return null;
+  const hasAnyActivity = list.some((d) => d.attempts > 0 || d.minutes > 0);
   const maxVal = Math.max(3, ...list.map((d) => Math.max(d.attempts, Math.ceil(d.minutes / 8))));
   const width = 420;
   const height = 54;
@@ -32,26 +33,40 @@ export function ActivityBarsChart({ days }: { days: RhythmDayPoint[] }) {
         y2={height - padBottom}
         stroke="var(--line)"
         strokeWidth={1}
+        strokeDasharray={hasAnyActivity ? undefined : "3 3"}
       />
+      {!hasAnyActivity && (
+        <text
+          x={width / 2}
+          y={Math.round((height - padBottom) / 2) + 2}
+          textAnchor="middle"
+          fontSize={10}
+          fill="var(--ink-3)"
+        >
+          完成首次闭卷练习后自动绘制频次
+        </text>
+      )}
       {list.map((d, idx) => {
         const score = Math.max(d.attempts, Math.ceil(d.minutes / 8));
-        const h = score > 0 ? Math.max(5, Math.round((score / maxVal) * plotH)) : 2;
+        const h = score > 0 ? Math.max(5, Math.round((score / maxVal) * plotH)) : hasAnyActivity ? 2 : 0;
         const x = padX + idx * slotW + (slotW - barW) / 2;
         const y = height - padBottom - h;
         const showTick = idx === 0 || idx === list.length - 1 || idx === Math.floor(list.length / 2);
         return (
           <g key={d.day}>
-            <rect
-              x={x}
-              y={y}
-              width={barW}
-              height={h}
-              rx={3}
-              fill={score > 0 ? "var(--chart-1)" : "var(--line)"}
-              fillOpacity={score > 0 ? 0.85 : 0.7}
-            >
-              <title>{`${d.day}：${d.attempts} 次作答 · ${d.minutes} 分钟`}</title>
-            </rect>
+            {h > 0 && (
+              <rect
+                x={x}
+                y={y}
+                width={barW}
+                height={h}
+                rx={3}
+                fill={score > 0 ? "var(--chart-1)" : "var(--line)"}
+                fillOpacity={score > 0 ? 0.85 : 0.6}
+              >
+                <title>{`${d.day}：${d.attempts} 次作答 · ${d.minutes} 分钟`}</title>
+              </rect>
+            )}
             {showTick && (
               <text
                 x={x + barW / 2}

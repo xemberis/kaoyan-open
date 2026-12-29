@@ -17,6 +17,7 @@ import { ChapterLogicMap } from "@/components/study/ChapterLogicMap";
 import {
   IconAlert,
   IconArrowRight,
+  IconCheck,
   IconCheckCircle,
   IconChevronRight,
   IconDiff,
@@ -29,7 +30,14 @@ import {
   IconTrash,
 } from "@/components/ui/Icons";
 import { InlineMathText, MathFormula } from "@/components/MathFormula";
-import { cleanText, IMPORTANCE_LABEL, isDemoText, isTypingTarget, ROUTE_INFO } from "@/lib/display";
+import {
+  cleanText,
+  IMPORTANCE_LABEL,
+  isDemoText,
+  isTypingTarget,
+  parseObjectiveOption,
+  ROUTE_INFO,
+} from "@/lib/display";
 
 interface StudyScope {
   exam_scope_id: string;
@@ -90,11 +98,22 @@ interface NoteItem {
   updated_at: number;
 }
 
+interface StudyPackSummary {
+  pack_id: string;
+  title: string;
+  pack_version: string;
+  subject_group: string;
+  demo_placeholder: boolean;
+  concept_count: number;
+  practiced_count: number;
+}
+
 interface StudySnapshotData {
   active_exam_scope_id: string;
   scopes: StudyScope[];
   concepts: StudyConcept[];
   notes: NoteItem[];
+  packs?: StudyPackSummary[];
   enabledPackCount: number;
 }
 
@@ -135,8 +154,13 @@ export function StudyClient({
   const [scopes, setScopes] = useState<StudyScope[]>(initialData.scopes ?? []);
   const [activeScopeId, setActiveScopeId] = useState(initialData.active_exam_scope_id ?? "");
   const [concepts, setConcepts] = useState<StudyConcept[]>(initialData.concepts ?? []);
+  const [packs, setPacks] = useState<StudyPackSummary[]>(initialData.packs ?? []);
   const [notes, setNotes] = useState<NoteItem[]>(initialData.notes ?? []);
   const [enabledPackCount, setEnabledPackCount] = useState(initialData.enabledPackCount ?? 0);
+  const [packFilter, setPackFilter] = useState<string>("all");
+  const [mapHeaderTitle, setMapHeaderTitle] = useState<string>(
+    initialData.packs?.[0]?.title || "知识骨架",
+  );
   const [selectedConceptId, setSelectedConceptId] = useState<string>(
     initialConceptId || initialData.concepts?.[0]?.concept_id || "",
   );
@@ -177,14 +201,20 @@ export function StudyClient({
     setScopes(data.scopes ?? []);
     setActiveScopeId(data.active_exam_scope_id ?? "");
     setConcepts(data.concepts ?? []);
+    setPacks(data.packs ?? []);
     setNotes(data.notes ?? []);
     setEnabledPackCount(data.enabledPackCount ?? 0);
     setSelectedConceptId((prev) => prev || data.concepts?.[0]?.concept_id || "");
   }, []);
 
   const visibleConcepts = useMemo(
-    () => (coreOnly ? concepts.filter((c) => c.importance_level === "core") : concepts),
-    [concepts, coreOnly],
+    () =>
+      concepts.filter((c) => {
+        if (packFilter !== "all" && c.pack_id !== packFilter) return false;
+        if (coreOnly && c.importance_level !== "core") return false;
+        return true;
+      }),
+    [concepts, coreOnly, packFilter],
   );
 
   const activeScope = scopes.find((s) => s.exam_scope_id === activeScopeId) ?? scopes[0] ?? null;
@@ -229,10 +259,11 @@ export function StudyClient({
       if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key.toUpperCase();
       if (!["A", "B", "C", "D"].includes(key)) return;
-      if (!micro.options.some((o) => o.startsWith(key))) return;
+      if (!micro.options.some((o, idx) => parseObjectiveOption(o, idx).letter === key)) return;
       e.preventDefault();
+      const normCorrect = micro.correct_option.trim().toUpperCase().slice(0, 1);
       setMicroChoice((prev) => ({ ...prev, [micro.question_id]: key }));
-      if (key !== micro.correct_option) {
+      if (key !== normCorrect) {
         void emitSignal(
           activeConcept.concept_id,
           "objective_distractor",
@@ -359,19 +390,23 @@ export function StudyClient({
           tabs={[
             { id: "study", label: "考点速查", href: "/study" },
             { id: "map", label: "逻辑地图", href: "/study?view=map" },
-            { id: "notes", label: "上传笔记生题", href: "/study/notes" },
+            { id: "notes", label: "主题/笔记生题", href: "/study/notes" },
           ]}
         />
         <header className="page-heading stack-xs">
           <p className="eyebrow">学科逻辑地图</p>
-          <h1 style={{ fontSize: 24, fontWeight: 700 }}>心理测量学 · 信度知识骨架</h1>
+          <h1 style={{ fontSize: 24, fontWeight: 700 }}>{mapHeaderTitle}</h1>
           <p className="text-sm subtle">
             先看懂「核心问题 → 母概念 → 推导要点」的因果链，再回到单节速查与闭卷默写，告别死记硬背。
           </p>
         </header>
         <ChapterLogicMap
           conceptQuestionMap={conceptQuestionMap}
+          concepts={concepts}
+          packs={packs}
           focusConceptId={activeConcept?.concept_id ?? null}
+          initialPackId={packFilter !== "all" ? packFilter : activeConcept?.pack_id ?? null}
+          onActivePackChange={(_pid, title) => setMapHeaderTitle(title)}
           onSelectConcept={(cid) => {
             setSelectedConceptId(cid);
             setViewMode("study");
@@ -387,11 +422,6 @@ export function StudyClient({
     <div className="reader" data-pane={pane}>
       {/* 左栏：范围 + 高频筛选 + 考点目录 */}
       <aside className="reader-toc" aria-label="考点目录">
-        <div className="stack-sm">
-          <p className="eyebrow">学习</p>
-          <h1 style={{ fontSize: 18, fontWeight: 680 }}>考点速查</h1>
-        </div>
-
         {activeScope && route && (
           <div className="scope-switch">
             <div className="row-between">
@@ -423,6 +453,29 @@ export function StudyClient({
         )}
 
         <div className="stack-sm">
+          {packs.length > 1 && (
+            <select
+              aria-label="按内容包筛选目录"
+              className="select select-sm"
+              style={{ width: "100%" }}
+              value={packFilter}
+              onChange={(e) => {
+                const nextPack = e.target.value;
+                setPackFilter(nextPack);
+                const firstHit = concepts.find(
+                  (c) => nextPack === "all" || c.pack_id === nextPack,
+                );
+                if (firstHit) setSelectedConceptId(firstHit.concept_id);
+              }}
+            >
+              <option value="all">全部专题（{concepts.length} 节）</option>
+              {packs.map((pk) => (
+                <option key={pk.pack_id} value={pk.pack_id}>
+                  {pk.title}（{pk.concept_count} 节）
+                </option>
+              ))}
+            </select>
+          )}
           <div className="row-between" style={{ paddingInline: 4 }}>
             <p className="text-xs subtle">考点目录 · {visibleConcepts.length}</p>
             <button
@@ -435,41 +488,77 @@ export function StudyClient({
             </button>
           </div>
           <div className="toc-list" role="list">
-            {visibleConcepts.map((c) => {
-              const weakCnt = c.weak_signals.reduce((s, w) => s + Number(w.cnt), 0);
-              const chMatch = c.chapter.match(/第\s*(\d+)/);
-              const secNum = chMatch ? chMatch[1].padStart(2, "0") : null;
-              return (
+            {visibleConcepts.length === 0 ? (
+              <div className="stack-xs" style={{ padding: "12px 6px" }}>
+                <p className="text-xs subtle">当前筛选下暂无核心考点</p>
                 <button
-                  key={c.concept_id}
                   type="button"
-                  role="listitem"
-                  className="toc-item"
-                  aria-current={activeConcept?.concept_id === c.concept_id ? "true" : undefined}
+                  className="btn btn-subtle btn-sm"
                   onClick={() => {
-                    setSelectedConceptId(c.concept_id);
-                    setRevealedBlocks({});
-                    setPopoverConceptId(null);
-                    setPane("read");
+                    setCoreOnly(false);
+                    setPackFilter("all");
                   }}
-                  title={`${c.chapter} · ${IMPORTANCE_LABEL[c.importance_level] ?? ""}考点`}
                 >
-                  <span className="importance-dot" data-level={c.importance_level} aria-hidden="true" />
-                  {secNum ? (
-                    <span className="toc-num">{secNum}</span>
-                  ) : c.pack_id === "user-notes-custom" ? (
-                    <span className="toc-num" style={{ color: "var(--success)" }}>笔</span>
-                  ) : null}
-                  <span className="grow">{c.title}</span>
-                  {weakCnt > 0 && <span className="text-xs subtle">⚑{weakCnt}</span>}
-                  {c.mastery_summary && c.mastery_summary.recoveredCount > 0 ? (
-                    <span className="text-xs" style={{ color: "var(--success)" }} title="已独立补回">✓</span>
-                  ) : c.mastery_summary && c.mastery_summary.avgM > 0.5 ? (
-                    <span className="text-xs" style={{ color: "var(--warn)" }} title="待巩固">●</span>
-                  ) : null}
+                  显示全部考点
                 </button>
-              );
-            })}
+              </div>
+            ) : (
+              visibleConcepts.map((c, idx) => {
+                const weakCnt = c.weak_signals.reduce((s, w) => s + Number(w.cnt), 0);
+                const chMatch = c.chapter.match(/第\s*(\d+)/);
+                const secNum = chMatch ? chMatch[1].padStart(2, "0") : null;
+                const showGroupHead =
+                  packs.length > 1 &&
+                  packFilter === "all" &&
+                  (idx === 0 || visibleConcepts[idx - 1].pack_id !== c.pack_id);
+                return (
+                  <div key={c.concept_id}>
+                    {showGroupHead && (
+                      <p className="toc-group-head">{c.pack_title}</p>
+                    )}
+                    <button
+                      type="button"
+                      role="listitem"
+                      className="toc-item"
+                      aria-current={activeConcept?.concept_id === c.concept_id ? "true" : undefined}
+                      onClick={() => {
+                        setSelectedConceptId(c.concept_id);
+                        setRevealedBlocks({});
+                        setPopoverConceptId(null);
+                        setPane("read");
+                      }}
+                      title={`${c.pack_title} · ${c.chapter} · ${IMPORTANCE_LABEL[c.importance_level] ?? ""}考点`}
+                    >
+                      <span className="importance-dot" data-level={c.importance_level} aria-hidden="true" />
+                      {secNum ? (
+                        <span className="toc-num">{secNum}</span>
+                      ) : c.pack_id === "user-notes-custom" ? (
+                        <span className="toc-num" style={{ color: "var(--success)" }}>笔</span>
+                      ) : null}
+                      <span className="grow">{c.title}</span>
+                      {weakCnt > 0 && (
+                        <span className="toc-state-icon text-xs subtle num" title={`已标记 ${weakCnt} 次`}>
+                          <IconFlag size={11} />
+                          {weakCnt}
+                        </span>
+                      )}
+                      {c.mastery_summary && c.mastery_summary.recoveredCount > 0 ? (
+                        <span
+                          className="toc-state-icon"
+                          style={{ color: "var(--success)" }}
+                          title="已独立补回"
+                          aria-label="已独立补回"
+                        >
+                          <IconCheck size={13} />
+                        </span>
+                      ) : c.mastery_summary && c.mastery_summary.avgM > 0.5 ? (
+                        <span className="toc-state-dot" title="待巩固" aria-label="待巩固" />
+                      ) : null}
+                    </button>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       </aside>
@@ -478,17 +567,22 @@ export function StudyClient({
       <section className="reader-canvas" aria-label="速查阅读">
         <div className="reader-paper">
           <div className="reader-topbar" style={{ margin: 0 }}>
-            <WorkspaceTabs
-              ariaLabel="学习分区"
-              activeId="study"
-              tabs={[
-                { id: "study", label: "考点速查", href: "/study" },
-                { id: "map", label: "逻辑地图", href: "/study?view=map" },
-                { id: "notes", label: "上传笔记生题", href: "/study/notes" },
-              ]}
-            />
+            <div className="mobile-only" style={{ width: "100%" }}>
+              <WorkspaceTabs
+                ariaLabel="学习分区"
+                activeId="study"
+                tabs={[
+                  { id: "study", label: "考点速查", href: "/study" },
+                  { id: "map", label: "逻辑地图", href: "/study?view=map" },
+                  { id: "notes", label: "主题/笔记生题", href: "/study/notes" },
+                ]}
+              />
+            </div>
+            <span className="text-xs subtle desktop-only">
+              {activeConcept ? `${activeConcept.chapter}` : "考点速查"}
+            </span>
             <div className="row">
-              {activeConcept && activeConcept.pack_id !== "user-notes-custom" && (
+              {activeConcept && (
                 <button
                   type="button"
                   className="btn btn-ghost btn-sm"
@@ -720,26 +814,26 @@ export function StudyClient({
                       <InlineMathText text={cleanText(micro.stem)} />
                     </p>
                     <div className="options">
-                      {micro.options.map((opt) => {
-                        const letter = opt.slice(0, 1);
-                        const bodyText = opt.replace(/^[A-D][.．、]\s*/, "");
+                      {micro.options.map((opt, idx) => {
+                        const { letter, body: bodyText } = parseObjectiveOption(opt, idx);
+                        const normCorrect = micro.correct_option.trim().toUpperCase().slice(0, 1);
                         const isPicked = picked === letter;
                         const result =
-                          picked && letter === micro.correct_option
+                          picked && letter === normCorrect
                             ? "correct"
-                            : isPicked && letter !== micro.correct_option
+                            : isPicked && letter !== normCorrect
                               ? "wrong"
                               : undefined;
                         return (
                           <button
-                            key={opt}
+                            key={`${letter}-${idx}`}
                             type="button"
                             className="option-card"
                             aria-pressed={isPicked}
                             data-result={result}
                             onClick={() => {
                               setMicroChoice((prev) => ({ ...prev, [micro.question_id]: letter }));
-                              if (letter !== micro.correct_option) {
+                              if (letter !== normCorrect) {
                                 void emitSignal(
                                   activeConcept.concept_id,
                                   "objective_distractor",
@@ -974,13 +1068,24 @@ export function StudyClient({
             }}
             placeholder="用自己的话写下理解或易混点…"
           />
-          <div className="row-between">
-            <span className="text-xs subtle">
+          <div className="row-between" style={{ flexWrap: "nowrap", gap: 8 }}>
+            <span
+              className="text-xs subtle"
+              style={{
+                flex: "1 1 auto",
+                minWidth: 0,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+              title={`关联：${activeConcept ? activeConcept.title : "通用"}`}
+            >
               关联：{activeConcept ? activeConcept.title.replace(/（.*?）$/, "") : "通用"}
             </span>
             <button
               type="button"
               className="btn btn-primary btn-sm"
+              style={{ flexShrink: 0 }}
               disabled={noteBusy || !noteTitle.trim() || !noteContent.trim()}
               onClick={() => void saveNote()}
             >
@@ -1005,9 +1110,9 @@ export function StudyClient({
           <div className="list">
             {[...conceptNotes, ...otherNotes].map((n) => (
               <article key={n.note_id} className="note-card">
-                <div className="row-between" style={{ alignItems: "flex-start", flexWrap: "nowrap" }}>
+                <div className="row-between" style={{ alignItems: "flex-start", flexWrap: "nowrap", gap: 8 }}>
                   <h4>{n.title}</h4>
-                  <div className="row" style={{ gap: 4, flexWrap: "nowrap" }}>
+                  <div className="row" style={{ gap: 4, flexWrap: "nowrap", flexShrink: 0 }}>
                     <button
                       type="button"
                       className="icon-btn"

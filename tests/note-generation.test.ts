@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { openDatabase, scanAndImportContentPacks } from "@kaoyan-open/kernel-schema";
 import {
+  SYLLABUS_TOPIC_PRESETS,
+  auditAiAnalysisOutput,
   extractConceptsFromNoteText,
   parseNoteGenerationOutput,
 } from "@kaoyan-open/byok-client";
@@ -184,6 +186,107 @@ test("Note pipeline extracts concepts offline, parses AI JSON & Markdown fallbac
     })) as { ok: boolean; savedSets: unknown[] };
     assert.equal(delRes.ok, true);
     assert.equal(delRes.savedSets.length, 0);
+  } finally {
+    db.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("No-note topic generation works offline and with AI paste-back across all 16 syllabus presets with zero hallucinations", async () => {
+  // 1. All 16 syllabus presets span 4 disciplines and pass 14-rule anti-hallucination audit cleanly
+  assert.equal(SYLLABUS_TOPIC_PRESETS.length, 16);
+  const disciplines = new Set(SYLLABUS_TOPIC_PRESETS.map((p) => p.discipline));
+  assert.equal(disciplines.size, 4);
+  for (const preset of SYLLABUS_TOPIC_PRESETS) {
+    const joined = [
+      preset.title,
+      preset.summary_seed,
+      ...preset.conditions,
+      ...preset.boundaries,
+      ...preset.common_confusions,
+      preset.counter_example,
+      ...preset.rubric_seeds.flatMap((r) => [r.title, r.rule_text, r.remediation_text]),
+      preset.objective_seed.stem,
+      preset.objective_seed.reference_answer,
+    ].join("\n");
+    const audit = auditAiAnalysisOutput(joined);
+    assert.equal(
+      audit.passed,
+      true,
+      `Preset ${preset.id} (${preset.title}) triggered guard: ${JSON.stringify(audit.findings)}`,
+    );
+  }
+
+  const { db, dir } = createTestDb();
+  try {
+    // 2. Extract prompt without ANY rawText
+    const ext = (await handleNoteGeneration(db, {
+      action: "extract",
+      sourceMode: "topic",
+      topicList: ["信号检测论（d' 与 β）", "记忆的三级加工模型"],
+      topicFocus: "boundary_compare",
+      difficulty: "exam_standard",
+      questionCount: 4,
+      includeSubjective: true,
+      includeObjective: true,
+    })) as { ok: boolean; promptText: string };
+    assert.equal(ext.ok, true);
+    assert.ok(ext.promptText.includes("免笔记按主题/考点原创出题"));
+    assert.ok(ext.promptText.includes("信号检测论"));
+
+    // 3. Offline topic generation without ANY rawText
+    const gen = (await handleNoteGeneration(db, {
+      action: "generate_offline",
+      sourceMode: "topic",
+      topicList: ["信号检测论（d' 与 β）", "记忆的三级加工模型"],
+      topicFocus: "boundary_compare",
+      difficulty: "exam_standard",
+      questionCount: 4,
+      includeSubjective: true,
+      includeObjective: true,
+    })) as {
+      ok: boolean;
+      mode: string;
+      guardAudit: { passed: boolean; findings: unknown[] };
+      draft: {
+        standardized_notes: unknown[];
+        subjective_exercises: Array<{ retest_variant: unknown; rubric_points: unknown[] }>;
+        objective_exercises: unknown[];
+      };
+    };
+    assert.equal(gen.ok, true);
+    assert.equal(gen.mode, "offline_topic");
+    assert.equal(gen.guardAudit.passed, true);
+    assert.equal(gen.draft.standardized_notes.length, 2);
+    assert.equal(gen.draft.subjective_exercises.length, 2);
+    assert.ok(gen.draft.subjective_exercises[0].rubric_points.length >= 2);
+    assert.ok(gen.draft.subjective_exercises[0].retest_variant);
+    assert.equal(gen.draft.objective_exercises.length, 1);
+
+    // 4. Save to library -> playable immediately in /practice
+    const saved = (await handleNoteGeneration(db, {
+      action: "save_to_library",
+      chapterLabel: "免笔记专题测试",
+      draftResult: gen.draft,
+    })) as { ok: boolean; savedQuestionIds: string[] };
+    assert.equal(saved.ok, true);
+    assert.ok(saved.savedQuestionIds.length >= 3);
+
+    const subjQid = saved.savedQuestionIds.find((id) => !id.includes("-OBJ-"))!;
+    const snap = getPracticeSnapshot(db, { questionId: subjQid });
+    assert.equal(snap.selected?.question_id, subjQid);
+    assert.equal(snap.selected?.pack_id, USER_CUSTOM_PACK_ID);
+
+    // 5. Web AI paste-back import also works with rawText="" in topic mode
+    const imported = (await handleNoteGeneration(db, {
+      action: "import_ai_result",
+      sourceMode: "topic",
+      topicList: ["记忆的三级加工模型"],
+      aiRawOutput: "感觉记忆保持时间极短，短时记忆容量约 7±2 组块，经复述编码进入长时记忆。",
+    })) as { ok: boolean; mode: string; guardAudit: { passed: boolean } };
+    assert.equal(imported.ok, true);
+    assert.equal(imported.mode, "imported_ai_topic");
+    assert.equal(imported.guardAudit.passed, true);
   } finally {
     db.close();
     fs.rmSync(dir, { recursive: true, force: true });

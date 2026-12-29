@@ -456,6 +456,36 @@ export function sha256Text(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+export function isQuestionVisibleToUser(
+  db: Database.Database,
+  questionId: string,
+  userAlias = "local-learner",
+  now = Date.now(),
+): boolean {
+  const row = db
+    .prepare(
+      `SELECT q.role
+       FROM question_items q
+       JOIN content_packs p ON p.pack_id = q.pack_id
+       WHERE q.question_id = ? AND p.enabled = 1 AND q.status = 'active'`,
+    )
+    .get(questionId) as { role: string } | undefined;
+  if (!row) return false;
+  if (row.role !== "sealed_variant") return true;
+
+  const unlocked = db
+    .prepare(
+      `SELECT 1 FROM retest_schedules
+       WHERE user_alias = ?
+         AND sealed_question_id = ?
+         AND status IN ('scheduled', 'dispatched', 'completed')
+         AND window_start_at <= ?
+       LIMIT 1`,
+    )
+    .get(userAlias, questionId, now);
+  return Boolean(unlocked);
+}
+
 export function recordPracticeAttempt(
   db: Database.Database,
   input: PracticeAttemptInput,
@@ -491,6 +521,10 @@ export function recordPracticeAttempt(
 
   if (!question) {
     throw new Error(`未找到题目: ${input.question_id}`);
+  }
+
+  if (!isQuestionVisibleToUser(db, input.question_id, input.user_alias, input.submitted_at)) {
+    throw new Error("该密封复测题尚未到达开放窗口，禁止提前查看或提交");
   }
 
   const normalizedPayload = JSON.stringify({
@@ -624,12 +658,40 @@ export function recordPracticeAttempt(
       input.status,
     );
 
-    if (input.schedule_id && effectiveRole === "retest") {
+    if (input.schedule_id && effectiveRole === "retest" && input.status === "submitted") {
+      const sched = db
+        .prepare(
+          `SELECT schedule_id, user_alias, concept_id, sealed_question_id, window_start_at, window_end_at, status
+           FROM retest_schedules
+           WHERE schedule_id = ?`,
+        )
+        .get(input.schedule_id) as
+        | {
+            schedule_id: string;
+            user_alias: string;
+            concept_id: string;
+            sealed_question_id: string | null;
+            window_start_at: number;
+            window_end_at: number;
+            status: string;
+          }
+        | undefined;
+      if (
+        !sched ||
+        sched.user_alias !== input.user_alias ||
+        (sched.status !== "scheduled" && sched.status !== "dispatched") ||
+        Number(sched.window_start_at) > input.submitted_at ||
+        Number(sched.window_end_at) < input.submitted_at ||
+        sched.concept_id !== question.concept_id ||
+        (sched.sealed_question_id && sched.sealed_question_id !== input.question_id)
+      ) {
+        throw new Error("复测任务与提交题目、用户或开放窗口不匹配，已拒绝结算");
+      }
       db.prepare(
         `UPDATE retest_schedules
          SET status = 'completed', completed_attempt_id = ?, updated_at = ?
-         WHERE schedule_id = ?`,
-      ).run(attemptId, input.submitted_at, input.schedule_id);
+         WHERE schedule_id = ? AND user_alias = ?`,
+      ).run(attemptId, input.submitted_at, input.schedule_id, input.user_alias);
     }
 
     return {
@@ -713,9 +775,21 @@ export function searchVisibleContent(
   query: string,
   options: { userAlias?: string; now?: number; limit?: number } = {},
 ): {
-  concepts: Array<{ concept_id: string; title: string; chapter: string }>;
+  concepts: Array<{
+    concept_id: string;
+    title: string;
+    chapter: string;
+    pack_id?: string;
+    pack_title?: string;
+  }>;
   notes: Array<{ note_id: string; concept_id: string | null; title: string; snippet: string }>;
-  questions: Array<{ question_id: string; stem: string; role: string }>;
+  questions: Array<{
+    question_id: string;
+    stem: string;
+    role: string;
+    pack_id?: string;
+    pack_title?: string;
+  }>;
 } {
   const userAlias = options.userAlias ?? "local-learner";
   const now = options.now ?? Date.now();
@@ -727,19 +801,31 @@ export function searchVisibleContent(
   const useFts = q.length >= 3;
 
   // 1. Concepts from content_fts (enabled packs only)
-  let concepts: Array<{ concept_id: string; title: string; chapter: string }> = [];
+  let concepts: Array<{
+    concept_id: string;
+    title: string;
+    chapter: string;
+    pack_id?: string;
+    pack_title?: string;
+  }> = [];
   if (!q) {
     concepts = (
       db
         .prepare(
-          `SELECT c.concept_id, c.title, c.chapter
+          `SELECT c.concept_id, c.title, c.chapter, c.pack_id, p.title AS pack_title
            FROM concepts c
            JOIN content_packs p ON p.pack_id = c.pack_id
            WHERE p.enabled = 1
            ORDER BY c.importance_weight DESC, c.concept_id ASC
            LIMIT ?`,
         )
-        .all(limit) as Array<{ concept_id: string; title: string; chapter: string }>
+        .all(limit) as Array<{
+        concept_id: string;
+        title: string;
+        chapter: string;
+        pack_id: string;
+        pack_title: string;
+      }>
     );
   } else {
     const matchedIds = new Set<string>();
@@ -771,12 +857,18 @@ export function searchVisibleContent(
       const ids = [...matchedIds];
       concepts = db
         .prepare(
-          `SELECT c.concept_id, c.title, c.chapter
+          `SELECT c.concept_id, c.title, c.chapter, c.pack_id, p.title AS pack_title
            FROM concepts c
            JOIN content_packs p ON p.pack_id = c.pack_id
            WHERE p.enabled = 1 AND c.concept_id IN (${ids.map(() => "?").join(",")})`,
         )
-        .all(...ids) as Array<{ concept_id: string; title: string; chapter: string }>;
+        .all(...ids) as Array<{
+        concept_id: string;
+        title: string;
+        chapter: string;
+        pack_id: string;
+        pack_title: string;
+      }>;
     }
   }
 
@@ -834,6 +926,13 @@ export function searchVisibleContent(
   }
 
   // 3. Questions: non-sealed from content_fts + ONLY unlocked sealed_variant from retest_schedules
+  const packTitleById = new Map<string, string>();
+  for (const pr of db
+    .prepare("SELECT pack_id, title FROM content_packs WHERE enabled = 1")
+    .all() as Array<{ pack_id: string; title: string }>) {
+    packTitleById.set(pr.pack_id, pr.title);
+  }
+
   const matchedQuestionIds = new Set<string>();
   if (!q) {
     const visible = listVisibleQuestions(db, {
@@ -844,10 +943,12 @@ export function searchVisibleContent(
     return {
       concepts,
       notes,
-      questions: visible.slice(0, limit).map(({ question_id, stem, role }) => ({
+      questions: visible.slice(0, limit).map(({ question_id, stem, role, pack_id }) => ({
         question_id,
         stem,
         role,
+        pack_id,
+        pack_title: packTitleById.get(pack_id) ?? pack_id,
       })),
     };
   }
@@ -880,7 +981,7 @@ export function searchVisibleContent(
   // Explicitly append ONLY unlocked sealed variants matching the query (never premature!)
   const unlockedSealed = db
     .prepare(
-      `SELECT q.question_id, q.stem, q.role
+      `SELECT q.question_id, q.stem, q.role, q.pack_id, p.title AS pack_title
        FROM question_items q
        JOIN content_packs p ON p.pack_id = q.pack_id
        WHERE p.enabled = 1
@@ -900,20 +1001,36 @@ export function searchVisibleContent(
     question_id: string;
     stem: string;
     role: string;
+    pack_id: string;
+    pack_title: string;
   }>;
 
-  let questions: Array<{ question_id: string; stem: string; role: string }> = [];
+  let questions: Array<{
+    question_id: string;
+    stem: string;
+    role: string;
+    pack_id?: string;
+    pack_title?: string;
+  }> = [];
   if (matchedQuestionIds.size > 0) {
     const ids = [...matchedQuestionIds];
     questions = db
       .prepare(
-        `SELECT question_id, stem, role
-         FROM question_items
-         WHERE question_id IN (${ids.map(() => "?").join(",")})
-           AND role IN ('initial', 'micro_check')
-           AND status = 'active'`,
+        `SELECT q.question_id, q.stem, q.role, q.pack_id, p.title AS pack_title
+         FROM question_items q
+         JOIN content_packs p ON p.pack_id = q.pack_id
+         WHERE p.enabled = 1
+           AND q.question_id IN (${ids.map(() => "?").join(",")})
+           AND q.role IN ('initial', 'micro_check')
+           AND q.status = 'active'`,
       )
-      .all(...ids) as Array<{ question_id: string; stem: string; role: string }>;
+      .all(...ids) as Array<{
+      question_id: string;
+      stem: string;
+      role: string;
+      pack_id: string;
+      pack_title: string;
+    }>;
   }
   for (const s of unlockedSealed) {
     if (!questions.some((x) => x.question_id === s.question_id)) {

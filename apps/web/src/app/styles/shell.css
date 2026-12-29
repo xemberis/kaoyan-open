@@ -53,7 +53,7 @@ html[data-rail="collapsed"] .app-main:has(.print-desk) {
   padding: 12px 10px 10px;
   background: var(--rail);
   border-right: 1px solid var(--line);
-  transition: width 220ms var(--ease), transform 260ms var(--ease);
+  transition: width 200ms var(--ease-out), transform 240ms var(--ease-drawer);
   overflow-x: hidden;
   overflow-y: auto;
   scrollbar-width: none;
@@ -83,12 +83,11 @@ html[data-focus="on"] .sidebar-rail {
 .brand-mark {
   display: grid;
   place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: 8px;
-  background: linear-gradient(145deg, var(--hero-from), var(--hero-to));
-  color: #fff;
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14), var(--shadow-sm);
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius);
+  background: var(--accent-solid);
+  color: var(--ink-inverse);
   flex-shrink: 0;
 }
 
@@ -156,9 +155,11 @@ html[data-rail="collapsed"] .rail-collapse {
   white-space: nowrap;
 }
 
-.rail-search:hover {
-  border-color: var(--line-strong);
-  color: var(--ink-2);
+@media (hover: hover) and (pointer: fine) {
+  .rail-search:hover {
+    border-color: var(--line-strong);
+    color: var(--ink-2);
+  }
 }
 
 .rail-search .kbd {
@@ -199,33 +200,27 @@ html[data-rail="collapsed"] .rail-search {
   transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
 }
 
-.nav-item:hover {
-  background: var(--hover);
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  .nav-item:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
 }
 
 .nav-item[aria-current="page"] {
-  background: var(--primary-soft);
-  color: var(--primary-ink);
-  font-weight: 660;
-  border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
-  box-shadow: var(--shadow-xs);
+  background: color-mix(in srgb, var(--ink) 7.5%, transparent);
+  color: var(--ink);
+  font-weight: 620;
+  box-shadow: none;
 }
 
-.nav-item[aria-current="page"]::before {
-  content: "";
-  position: absolute;
-  left: 0;
-  top: 50%;
-  transform: translateY(-50%);
-  width: 3px;
-  height: 16px;
-  border-radius: 999px;
-  background: var(--primary);
+.dark .nav-item[aria-current="page"] {
+  background: color-mix(in srgb, var(--ink) 9%, transparent);
+  box-shadow: none;
 }
 
 .nav-item[aria-current="page"] svg {
-  color: var(--primary);
+  color: var(--ink);
 }
 
 .nav-group {
@@ -253,9 +248,11 @@ html[data-rail="collapsed"] .rail-search {
   transition: color var(--dur) var(--ease), background var(--dur) var(--ease), border-color var(--dur) var(--ease);
 }
 
-.nav-sub-item:hover {
-  background: var(--hover);
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  .nav-sub-item:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
 }
 
 .nav-sub-item[aria-current="page"] {
@@ -283,11 +280,11 @@ html[data-rail="collapsed"] .nav-item {
   min-width: 18px;
   height: 18px;
   padding: 0 5px;
-  border-radius: 999px;
-  background: var(--sunken);
-  color: var(--ink-3);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
+  color: var(--ink-2);
   font-size: 11px;
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
@@ -297,11 +294,11 @@ html[data-rail="collapsed"] .nav-item {
 }
 
 .rail-progress-card {
-  margin: 10px 2px 4px;
-  padding: 10px 11px;
-  border-radius: var(--radius-lg);
-  background: color-mix(in srgb, var(--surface) 78%, transparent);
-  border: 1px solid var(--line);
+  margin: 12px 2px 4px;
+  padding: 12px 8px 6px;
+  border-radius: 0;
+  background: transparent;
+  border-top: 1px solid var(--line);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -309,8 +306,8 @@ html[data-rail="collapsed"] .nav-item {
 
 .rail-progress-title {
   font-size: 12px;
-  font-weight: 650;
-  color: var(--ink);
+  font-weight: 600;
+  color: var(--ink-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -322,15 +319,15 @@ html[data-rail="collapsed"] .nav-item {
   color: var(--primary-ink);
   background: var(--primary-soft);
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: var(--radius-sm);
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
 }
 
 .rail-progress-bar {
-  height: 5px;
-  border-radius: 999px;
-  background: var(--sunken);
+  height: 3px;
+  border-radius: 2px;
+  background: var(--line);
   overflow: hidden;
 }
 
@@ -365,8 +362,10 @@ html[data-rail="collapsed"] .nav-item {
   transition: background var(--dur) var(--ease);
 }
 
-.rail-quick-link:hover {
-  background: var(--primary-soft);
+@media (hover: hover) and (pointer: fine) {
+  .rail-quick-link:hover {
+    background: var(--primary-soft);
+  }
 }
 
 @media (pointer: coarse), (max-width: 768px) {
@@ -425,9 +424,11 @@ html[data-rail="collapsed"] .rail-footer-row {
   white-space: nowrap;
 }
 
-.rail-status:hover {
-  background: var(--hover);
-  color: var(--ink);
+@media (hover: hover) and (pointer: fine) {
+  .rail-status:hover {
+    background: var(--hover);
+    color: var(--ink);
+  }
 }
 
 .status-dot {
@@ -514,6 +515,12 @@ html[data-rail="collapsed"] .rail-footer-row {
 
   .mobile-title span {
     color: var(--ink-3);
+  }
+
+  .mobile-title span:last-child {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .sidebar-rail,

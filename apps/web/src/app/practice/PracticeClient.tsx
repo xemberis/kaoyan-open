@@ -40,12 +40,14 @@ import {
   fmtDuration,
   isDemoText,
   isTypingTarget,
+  parseObjectiveOption,
   type ErrorTag,
 } from "@/lib/display";
 
 interface QuestionSummary {
   question_id: string;
   pack_id: string;
+  pack_title?: string;
   concept_id: string;
   chapter?: string;
   concept_title?: string;
@@ -88,6 +90,7 @@ interface DraftData {
 interface ObjectiveQuestionItem {
   question_id: string;
   pack_id: string;
+  pack_title?: string;
   concept_id: string;
   chapter: string;
   concept_title: string;
@@ -99,8 +102,17 @@ interface ObjectiveQuestionItem {
   is_user_generated?: boolean;
 }
 
+interface PracticePackSummary {
+  pack_id: string;
+  title: string;
+  is_user_generated: boolean;
+  subjective_count: number;
+  objective_count: number;
+}
+
 interface PracticeSnapshotData {
   now: number;
+  packs?: PracticePackSummary[];
   questions: QuestionSummary[];
   practicedQuestionIds?: string[];
   latestDraft?: {
@@ -294,8 +306,9 @@ export function PracticeClient({
   const [objectiveQuestions, setObjectiveQuestions] = useState<ObjectiveQuestionItem[]>(
     initialData.objectiveQuestions ?? [],
   );
+  const [packs] = useState<PracticePackSummary[]>(initialData.packs ?? []);
   // 练习中心筛选状态
-  const [sourceFilter, setSourceFilter] = useState<"all" | "official" | "custom">("all");
+  const [packFilter, setPackFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "unpracticed" | "wrong">("all");
   const [chapterFilter, setChapterFilter] = useState<string>("");
   const [countLimit, setCountLimit] = useState<number>(0); // 0 = 全部
@@ -495,16 +508,29 @@ export function PracticeClient({
     );
   }, [objectiveQuestions, objWrongOnly, objAnswers]);
 
-  const currentObj = visibleObjectives[objIdx] ?? visibleObjectives[0] ?? null;
+  const displayObjQuestions = useMemo(() => {
+    if (sessionQuestionIds && practiceMode === "objective") {
+      const filtered = visibleObjectives.filter((q) =>
+        sessionQuestionIds.includes(q.question_id),
+      );
+      if (filtered.length > 0) return filtered;
+      if (objWrongOnly) return [];
+    }
+    return visibleObjectives;
+  }, [visibleObjectives, sessionQuestionIds, practiceMode, objWrongOnly]);
+
+  const activeObj = displayObjQuestions[objIdx] ?? displayObjQuestions[0] ?? null;
   const objDoneCount = Object.keys(objAnswers).length;
   const objCorrectCount = Object.values(objAnswers).filter((a) => a.correct).length;
 
   const answerObjective = useCallback(
     async (q: ObjectiveQuestionItem, letter: string) => {
-      const correct = letter === q.correct_option;
+      const normPicked = letter.trim().toUpperCase().slice(0, 1);
+      const normCorrect = q.correct_option.trim().toUpperCase().slice(0, 1);
+      const correct = normPicked === normCorrect;
       setObjAnswers((prev) => ({
         ...prev,
-        [q.question_id]: { picked: letter, correct, explanation: q.reference_answer },
+        [q.question_id]: { picked: normPicked, correct, explanation: q.reference_answer },
       }));
       if (!correct) {
         setObjectiveQuestions((prev) =>
@@ -518,7 +544,7 @@ export function PracticeClient({
       await fetch("/api/practice/objective", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question_id: q.question_id, picked_option: letter }),
+        body: JSON.stringify({ question_id: q.question_id, picked_option: normPicked }),
       }).catch(() => {});
     },
     [],
@@ -546,23 +572,28 @@ export function PracticeClient({
 
   // Objective quiz keyboard shortcuts: A/B/C/D answer, ArrowRight / Enter next
   useEffect(() => {
-    if (practiceMode !== "objective" || !currentObj) return;
+    if (phase !== "practice" || practiceMode !== "objective" || !activeObj) return;
     const onKey = (e: KeyboardEvent) => {
       if (isTypingTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
       const key = e.key.toUpperCase();
-      if (["A", "B", "C", "D"].includes(key) && currentObj.options.some((o) => o.startsWith(key))) {
+      if (
+        ["A", "B", "C", "D"].includes(key) &&
+        activeObj.options.some((o, idx) => parseObjectiveOption(o, idx).letter === key)
+      ) {
         e.preventDefault();
-        void answerObjective(currentObj, key);
+        void answerObjective(activeObj, key);
         return;
       }
-      if ((e.key === "ArrowRight" || e.key === "Enter") && objAnswers[currentObj.question_id]) {
+      if ((e.key === "ArrowRight" || e.key === "Enter") && objAnswers[activeObj.question_id]) {
         e.preventDefault();
-        setObjIdx((i) => (visibleObjectives.length > 0 ? (i + 1) % visibleObjectives.length : 0));
+        setObjIdx((i) =>
+          displayObjQuestions.length > 0 ? (i + 1) % displayObjQuestions.length : 0,
+        );
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [practiceMode, currentObj, objAnswers, visibleObjectives.length, answerObjective]);
+  }, [phase, practiceMode, activeObj, objAnswers, displayObjQuestions.length, answerObjective]);
 
   const judging = practiceMode === "subjective" && Boolean(attemptId) && !judgeResult;
 
@@ -614,6 +645,12 @@ export function PracticeClient({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [judging, rubrics, activeRow, focusMode]);
+
+  useEffect(() => {
+    if (!judging) return;
+    const activeEl = checkRef.current?.querySelector('.rubric-row[data-active="true"]') as HTMLElement | null;
+    activeEl?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [judging, activeRow]);
 
   useEffect(() => {
     if (judgeResult) summaryRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -848,40 +885,96 @@ export function PracticeClient({
   const demo = isDemoText(selected.stem);
   const locked = Boolean(attemptId);
 
-  const hasCustomQuestions =
-    questions.some((q) => q.is_user_generated) ||
-    objectiveQuestions.some((q) => q.is_user_generated);
+  const packChoices: PracticePackSummary[] =
+    packs.length > 0
+      ? packs
+      : Array.from(
+          new Map(
+            [...questions, ...objectiveQuestions].map((q) => [
+              q.pack_id,
+              {
+                pack_id: q.pack_id,
+                title: q.pack_title || q.pack_id,
+                is_user_generated: Boolean(q.is_user_generated),
+                subjective_count: questions.filter((x) => x.pack_id === q.pack_id).length,
+                objective_count: objectiveQuestions.filter((x) => x.pack_id === q.pack_id).length,
+              },
+            ]),
+          ).values(),
+        );
+  const showPackFilter = packChoices.length > 1;
+  const activePackMeta = packFilter !== "all" ? packChoices.find((p) => p.pack_id === packFilter) ?? null : null;
 
-  const availableChapters = Array.from(
-    new Set(
-      (practiceMode === "subjective" ? questions : objectiveQuestions)
-        .map((q) => q.chapter || "综合章节")
-        .filter(Boolean),
-    ),
+  const chapterOptionPool = (practiceMode === "subjective" ? questions : objectiveQuestions).filter(
+    (q) => packFilter === "all" || q.pack_id === packFilter,
   );
+  const chapterOptionsMap = new Map<string, string>();
+  for (const q of chapterOptionPool) {
+    const ch = q.chapter || "综合章节";
+    const key = showPackFilter && packFilter === "all" ? `${q.pack_id}::${ch}` : ch;
+    const label =
+      showPackFilter && packFilter === "all"
+        ? `${q.pack_title || q.pack_id} · ${ch}`
+        : ch;
+    if (!chapterOptionsMap.has(key)) chapterOptionsMap.set(key, label);
+  }
+  const availableChapters = [...chapterOptionsMap.entries()].map(([value, label]) => ({
+    value,
+    label,
+  }));
+
+  const matchesChapter = (q: { pack_id: string; chapter?: string }) => {
+    if (!chapterFilter) return true;
+    const ch = q.chapter || "综合章节";
+    if (chapterFilter.includes("::")) {
+      return `${q.pack_id}::${ch}` === chapterFilter;
+    }
+    return ch === chapterFilter;
+  };
 
   const filteredSubjPool = questions.filter((q) => {
-    if (sourceFilter === "official" && q.is_user_generated) return false;
-    if (sourceFilter === "custom" && !q.is_user_generated) return false;
+    if (packFilter !== "all" && q.pack_id !== packFilter) return false;
     if (statusFilter === "unpracticed" && practicedIds.includes(q.question_id)) return false;
-    if (chapterFilter && (q.chapter || "综合章节") !== chapterFilter) return false;
+    if (!matchesChapter(q)) return false;
     return true;
   });
 
   const filteredObjPool = objectiveQuestions.filter((q) => {
-    if (sourceFilter === "official" && q.is_user_generated) return false;
-    if (sourceFilter === "custom" && !q.is_user_generated) return false;
+    if (packFilter !== "all" && q.pack_id !== packFilter) return false;
     if (statusFilter === "wrong" && q.wrong_count === 0) return false;
-    if (chapterFilter && q.chapter !== chapterFilter) return false;
+    if (!matchesChapter(q)) return false;
     return true;
   });
 
+  const mockObjectivesPool = objectiveQuestions.filter(
+    (q) => packFilter === "all" || q.pack_id === packFilter,
+  );
+  const mockSubjectivesPool = questions.filter(
+    (q) => packFilter === "all" || q.pack_id === packFilter,
+  );
+  const mockScopeSuffix = activePackMeta ? ` · ${activePackMeta.title}` : showPackFilter ? " · 全部专题" : "";
+
   const mockPresetSpec =
     mockPreset === "mini"
-      ? { label: "迷你卷", minutes: 15, objCount: Math.min(4, objectiveQuestions.length), subjCount: Math.min(1, questions.length) }
+      ? {
+          label: `迷你卷${mockScopeSuffix}`,
+          minutes: 15,
+          objCount: Math.min(4, mockObjectivesPool.length),
+          subjCount: Math.min(1, mockSubjectivesPool.length),
+        }
       : mockPreset === "standard"
-        ? { label: "标准卷", minutes: 30, objCount: Math.min(6, objectiveQuestions.length), subjCount: Math.min(2, questions.length) }
-        : { label: "全章卷", minutes: 45, objCount: Math.min(8, objectiveQuestions.length), subjCount: Math.min(3, questions.length) };
+        ? {
+            label: `标准卷${mockScopeSuffix}`,
+            minutes: 30,
+            objCount: Math.min(6, mockObjectivesPool.length),
+            subjCount: Math.min(2, mockSubjectivesPool.length),
+          }
+        : {
+            label: `全章卷${mockScopeSuffix}`,
+            minutes: 45,
+            objCount: Math.min(8, mockObjectivesPool.length),
+            subjCount: Math.min(3, mockSubjectivesPool.length),
+          };
 
   const activePoolCount =
     practiceMode === "mock"
@@ -902,14 +995,6 @@ export function PracticeClient({
       : questions;
   const displaySubjQuestions =
     sessionSubjQuestions.length > 0 ? sessionSubjQuestions : questions;
-
-  const sessionObjQuestions =
-    sessionQuestionIds && practiceMode === "objective"
-      ? visibleObjectives.filter((q) => sessionQuestionIds.includes(q.question_id))
-      : visibleObjectives;
-  const displayObjQuestions =
-    sessionObjQuestions.length > 0 ? sessionObjQuestions : visibleObjectives;
-  const activeObj = displayObjQuestions[objIdx] ?? displayObjQuestions[0] ?? null;
 
   const currentIdx = displaySubjQuestions.findIndex((q) => q.question_id === selected.question_id);
   const prevQuestion = currentIdx > 0 ? displaySubjQuestions[currentIdx - 1] : null;
@@ -972,7 +1057,7 @@ export function PracticeClient({
           activeId="practice"
           tabs={[
             { id: "practice", label: "按题型练习", href: "/practice" },
-            { id: "notes", label: "上传笔记生题", href: "/study/notes" },
+            { id: "notes", label: "主题/笔记生题", href: "/study/notes" },
             { id: "print", label: "导出试卷", href: "/practice/print" },
           ]}
         />
@@ -1012,9 +1097,9 @@ export function PracticeClient({
           </Callout>
         )}
 
-        <section className="surface surface-pad stack">
-          <div className="row-between">
-            <strong className="text-sm">1. 选择题型</strong>
+        <section className="section">
+          <div className="section-head">
+            <h2 className="section-title">1. 选择题型</h2>
           </div>
           <div className="type-pick-grid" role="group" aria-label="选择题型">
             <button
@@ -1085,7 +1170,7 @@ export function PracticeClient({
           </div>
         </section>
 
-        <section className="surface surface-pad stack">
+        <section className="practice-config-panel">
           <div className="row-between">
             <strong className="text-sm">
               {practiceMode === "mock" ? "2. 选择模考套卷规格" : "2. 选择范围与题量"}
@@ -1096,6 +1181,28 @@ export function PracticeClient({
                 : `匹配 ${activePoolCount} 题`}
             </span>
           </div>
+
+          {showPackFilter && (
+            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+              <span className="text-xs subtle" style={{ minWidth: 56 }}>专题题库</span>
+              <select
+                aria-label="按内容包筛选题库"
+                className="select select-sm"
+                value={packFilter}
+                onChange={(e) => {
+                  setPackFilter(e.target.value);
+                  setChapterFilter("");
+                }}
+              >
+                <option value="all">全部专题（{packChoices.length} 个内容包）</option>
+                {packChoices.map((pk) => (
+                  <option key={pk.pack_id} value={pk.pack_id}>
+                    {pk.title}（{pk.subjective_count} 主 / {pk.objective_count} 客）
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {practiceMode === "mock" ? (
             <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -1113,22 +1220,6 @@ export function PracticeClient({
             </div>
           ) : (
             <>
-
-          {hasCustomQuestions && (
-            <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-              <span className="text-xs subtle" style={{ minWidth: 56 }}>题库来源</span>
-              <Segmented
-                ariaLabel="题库来源"
-                value={sourceFilter}
-                onChange={setSourceFilter}
-                items={[
-                  { value: "all", label: "全部题库" },
-                  { value: "official", label: "312 信度样章" },
-                  { value: "custom", label: "我的笔记生题" },
-                ]}
-              />
-            </div>
-          )}
 
           <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
             <span className="text-xs subtle" style={{ minWidth: 56 }}>筛选条件</span>
@@ -1162,8 +1253,8 @@ export function PracticeClient({
             >
               <option value="">全部章节</option>
               {availableChapters.map((ch) => (
-                <option key={ch} value={ch}>
-                  {ch}
+                <option key={ch.value} value={ch.value}>
+                  {ch.label}
                 </option>
               ))}
             </select>
@@ -1210,8 +1301,8 @@ export function PracticeClient({
               : "当前筛选下没有可练题目，请放宽条件。"}
           </span>
           <div className="row" style={{ gap: 8 }}>
-            <Link href="/study/notes" className="btn">
-              用我的笔记生成新题
+            <Link href="/study/notes?mode=topic" className="btn">
+              免笔记按主题出题
             </Link>
             <button
               type="button"
@@ -1391,8 +1482,8 @@ export function PracticeClient({
       <MockExamRunner
         presetLabel={mockPresetSpec.label}
         durationMinutes={mockPresetSpec.minutes}
-        objectives={objectiveQuestions.slice(0, mockPresetSpec.objCount)}
-        subjectives={questions.slice(0, mockPresetSpec.subjCount)}
+        objectives={mockObjectivesPool.slice(0, mockPresetSpec.objCount)}
+        subjectives={mockSubjectivesPool.slice(0, mockPresetSpec.subjCount)}
         onExit={() => {
           setFocusMode(false);
           setPhase("select");
@@ -1572,13 +1663,13 @@ export function PracticeClient({
               </p>
 
               <div className="stack-sm">
-                {activeObj.options.map((opt) => {
-                  const letter = opt.slice(0, 1);
-                  const bodyText = opt.replace(/^[A-D][.．、]\s*/, "");
+                {activeObj.options.map((opt, idx) => {
+                  const { letter, body: bodyText } = parseObjectiveOption(opt, idx);
                   const ans = objAnswers[activeObj.question_id];
                   const isPicked = ans?.picked === letter;
+                  const normCorrect = activeObj.correct_option.trim().toUpperCase().slice(0, 1);
                   const resultTone = ans
-                    ? letter === activeObj.correct_option
+                    ? letter === normCorrect
                       ? "correct"
                       : isPicked
                         ? "wrong"
@@ -1586,7 +1677,7 @@ export function PracticeClient({
                     : undefined;
                   const eliminated = (objEliminated[activeObj.question_id] ?? []).includes(letter);
                   return (
-                    <div key={opt} className="obj-option-wrap" data-eliminated={eliminated ? "true" : undefined}>
+                    <div key={`${letter}-${idx}`} className="obj-option-wrap" data-eliminated={eliminated ? "true" : undefined}>
                       <button
                         type="button"
                         className="option-card"
@@ -1639,7 +1730,14 @@ export function PracticeClient({
                           void saveObjectiveWrongNote(activeObj, objAnswers[activeObj.question_id].picked)
                         }
                       >
-                        {savedObjNotes[activeObj.question_id] ? "已存入笔记 ✓" : "存为个人错题笔记"}
+                        {savedObjNotes[activeObj.question_id] ? (
+                          <>
+                            <IconCheck size={13} />
+                            已存入笔记
+                          </>
+                        ) : (
+                          "存为个人错题笔记"
+                        )}
                       </button>
                     ) : undefined
                   }
@@ -1798,7 +1896,7 @@ export function PracticeClient({
                   {demo && <Tag tone="outline">示例内容</Tag>}
                   <Link
                     href={`/study?concept_id=${encodeURIComponent(selected.concept_id)}&from=practice&return_qid=${encodeURIComponent(selected.question_id)}`}
-                    className="btn btn-ghost btn-sm"
+                    className="btn btn-subtle btn-sm"
                     title="回到本节速查，当前草稿会自动保留"
                   >
                     回看本节速查（保留草稿）
@@ -1827,10 +1925,10 @@ export function PracticeClient({
                   { value: "outline", label: "只列提纲" },
                 ]}
               />
-              <div className="row" style={{ gap: 4 }}>
+              <div className="row" style={{ gap: 6 }}>
                 <button
                   type="button"
-                  className="btn btn-ghost btn-sm"
+                  className="btn btn-subtle btn-sm"
                   onClick={() => applyStemAnnotation("highlight")}
                 >
                   标亮选中词
@@ -1850,7 +1948,7 @@ export function PracticeClient({
                 {selected.outline_hints.length > 0 && !locked && (
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
+                    className="btn btn-subtle btn-sm"
                     onClick={() => {
                       setShowOutlineHints((v) => !v);
                       if (!showOutlineHints) setHintUsed(true);

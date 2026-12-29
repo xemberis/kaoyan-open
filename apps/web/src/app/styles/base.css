@@ -35,6 +35,34 @@ h2 {
   text-wrap: balance;
 }
 
+p {
+  text-wrap: pretty;
+}
+
+/* 克制细滚动条 */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--line-strong);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--ink-3);
+}
+
 h1,
 h2,
 h3,
@@ -168,9 +196,15 @@ summary::-webkit-details-marker {
 
 .eyebrow {
   font-size: 12px;
-  font-weight: 700;
-  letter-spacing: 0.025em;
+  font-weight: 500;
+  letter-spacing: 0.03em;
   color: var(--ink-3);
+}
+
+.serif-title {
+  font-family: var(--font-serif);
+  font-weight: 600;
+  letter-spacing: -0.01em;
 }
 
 .prose-study {
@@ -210,24 +244,35 @@ summary::-webkit-details-marker {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  min-width: 0;
 }
 
 .stack-sm {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
 }
 
 .stack-xs {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  min-width: 0;
 }
 
 .stack-lg {
   display: flex;
   flex-direction: column;
   gap: 28px;
+  min-width: 0;
+}
+
+.stack > *,
+.stack-sm > *,
+.stack-xs > *,
+.row-between > * {
+  min-width: 0;
 }
 
 .row {

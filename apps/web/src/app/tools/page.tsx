@@ -4,6 +4,7 @@ import {
   getDb,
   getDiagnosticsSnapshot,
   getHealthSummary,
+  listOptionalVocabPacks,
   listPacksFormatted,
 } from "@kaoyan-open/app-core";
 import { ToolsClient } from "./ToolsClient";
@@ -18,6 +19,7 @@ export default async function ToolsPage({
   const sp = await searchParams;
   const db = getDb();
   const initialPacks = listPacksFormatted(db);
+  const initialOptionalVocabPacks = listOptionalVocabPacks(db);
   const initialHealth = getHealthSummary(db);
   const initialByok = getByokStatus(db);
   const initialDiagnostics = getDiagnosticsSnapshot(db);
@@ -27,6 +29,7 @@ export default async function ToolsPage({
     <ToolsClient
       initialSection={sp.section ?? null}
       initialPacks={initialPacks as never}
+      initialOptionalVocabPacks={initialOptionalVocabPacks as never}
       initialClockOffset={initialHealth.clockOffsetHours}
       initialByok={initialByok as never}
       initialDiagnostics={initialDiagnostics as never}

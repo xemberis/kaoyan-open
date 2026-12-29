@@ -67,6 +67,7 @@ export const ALLOWED_SETTING_KEYS = new Set<string>([
   "deload_max_items",
   "deload_undo_snapshot",
   "last_backup_at",
+  "vocab_daily_limit",
 ]);
 
 export const SettingsPatchSchema = z
@@ -93,6 +94,7 @@ export const SettingsPatchSchema = z
     deload_max_items: z.number().int().min(1).max(10).nullable().optional(),
     deload_undo_snapshot: z.unknown().nullable().optional(),
     last_backup_at: z.number().int().nonnegative().nullable().optional(),
+    vocab_daily_limit: z.number().int().min(5).max(200).optional(),
   })
   .strict();
 
@@ -175,6 +177,7 @@ export const StudyEventInputSchema = z.object({
     "reading_flag",
     "note_diff",
     "objective_distractor",
+    "objective_correct",
     "vocab_card_review",
     "retest_interview",
   ]),
@@ -250,6 +253,12 @@ export const NoteGenerateInputSchema = z.object({
     "save_to_library",
     "delete_set",
   ]),
+  sourceMode: z.enum(["note", "topic"]).optional(),
+  topicList: z.array(z.string().min(1).max(120)).max(12).optional(),
+  topicFocus: z
+    .enum(["balanced", "boundary_compare", "experiment_design", "stats_method", "application"])
+    .optional(),
+  difficulty: z.enum(["foundation", "exam_standard", "challenge"]).optional(),
   rawText: z.string().max(40000).optional(),
   fileName: z.string().max(160).optional(),
   bookEdition: z.string().max(160).optional(),
@@ -262,4 +271,19 @@ export const NoteGenerateInputSchema = z.object({
   aiRawOutput: z.string().max(80000).optional(),
   draftResult: z.unknown().optional(),
   conceptId: z.string().max(160).optional(),
+});
+
+export const VocabReviewInputSchema = z.object({
+  word_id: z.string().min(1).max(80),
+  rating: z.enum(["again", "hard", "good", "easy"]),
+});
+
+export const VocabPackActionInputSchema = z.object({
+  action: z.enum(["mount", "toggle"]),
+  pack_id: z.string().min(1).max(120),
+  enabled: z.boolean().optional(),
+});
+
+export const ReviewAiAuditInputSchema = z.object({
+  text: z.string().min(1).max(30000),
 });

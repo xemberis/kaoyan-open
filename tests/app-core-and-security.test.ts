@@ -272,12 +272,12 @@ test("PrintQrService filters by rewrite/maxMinutes and logs paper_self_check wit
   }
 });
 
-test("Diagnostics snapshot reports v2 user_version, WAL/FK, FTS5 counts and live pack checksum", () => {
+test("Diagnostics snapshot reports v3 user_version, WAL/FK, FTS5 counts and live pack checksum", () => {
   const db = openDatabase(":memory:");
   try {
     scanAndImportContentPacks(db, packsRoot);
     const diag = getDiagnosticsSnapshot(db, process.cwd());
-    assert.equal(diag.userVersion, 2);
+    assert.equal(diag.userVersion, 3);
     assert.equal(diag.foreignKeys, true);
     assert.ok(diag.counts.content_fts > 0);
     assert.equal(diag.packVerifications.every((p) => p.ok), true);

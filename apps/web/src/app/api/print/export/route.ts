@@ -47,6 +47,7 @@ export async function GET(request: Request) {
       ? filterParam
       : "all";
   const errorTag = url.searchParams.get("error_tag") || null;
+  const packId = url.searchParams.get("pack_id") || null;
   const idsRaw = url.searchParams.get("ids") || "";
   const ids = idsRaw
     .split(",")
@@ -66,6 +67,7 @@ export async function GET(request: Request) {
       format: "docx",
       mode,
       filter,
+      packId,
       errorTag,
       ids: ids.length > 0 ? ids : undefined,
       maxMinutes,
@@ -91,6 +93,7 @@ export async function GET(request: Request) {
     format: "html",
     mode,
     filter,
+    packId,
     errorTag,
     ids: ids.length > 0 ? ids : undefined,
     maxMinutes,

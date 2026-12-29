@@ -1,6 +1,6 @@
 {
   "name": "kaoyan-open",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "心理学考研工具开源版（M1 完整开源信度样章本地引擎）",
   "license": "MIT",
   "private": true,
@@ -19,7 +19,9 @@
     "hygiene-audit": "node scripts/hygiene-audit.mjs",
     "export-verify": "tsx scripts/export-verify.ts",
     "checksums": "node scripts/checksums.mjs",
-    "make-icon": "node scripts/make-icon.mjs"
+    "make-icon": "node scripts/make-icon.mjs",
+    "package:portable": "node scripts/build-portable.mjs",
+    "test:portable": "node tests/portable-smoke.mjs"
   },
   "dependencies": {
     "better-sqlite3": "^12.11.1",

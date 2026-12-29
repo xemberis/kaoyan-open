@@ -5,6 +5,7 @@ const ROOT_WHITELIST = new Set([
   "apps",
   "packages",
   "content-packs",
+  "optional-packs",
   "tests",
   "scripts",
   "docs",
@@ -28,6 +29,7 @@ const ROOT_WHITELIST = new Set([
   "backups",
   "logs",
   "tmp-test",
+  "dist-portable",
   ".git",
 ]);
 
@@ -40,6 +42,7 @@ const SKIP_DIRS = new Set([
   "backups",
   "logs",
   "tmp-test",
+  "dist-portable",
 ]);
 
 const FORBIDDEN_PATTERNS = [
@@ -186,6 +189,43 @@ export function runHygieneAudit(repoRoot = process.cwd()) {
   }
   if (formalPackCount === 0) {
     issues.push("content-packs/ 至少需要包含 1 个非占位正式内容包 (demo_placeholder: false)");
+  }
+
+  // 5. Verify optional-packs (e.g. english-vocab-5544) license, rights-audit, checksum & zero redacted-example leak
+  const optionalDir = path.join(repoRoot, "optional-packs");
+  if (fs.existsSync(optionalDir)) {
+    for (const ent of fs.readdirSync(optionalDir, { withFileTypes: true })) {
+      if (!ent.isDirectory()) continue;
+      const dir = path.join(optionalDir, ent.name);
+      const mPath = path.join(dir, "manifest.json");
+      const aPath = path.join(dir, "rights-audit.json");
+      const wPath = path.join(dir, "words.json");
+      if (!fs.existsSync(mPath) || !fs.existsSync(aPath) || !fs.existsSync(wPath)) {
+        issues.push(`可选扩展包缺少必需文件 (manifest/rights-audit/words): ${ent.name}`);
+        continue;
+      }
+      const m = JSON.parse(fs.readFileSync(mPath, "utf8"));
+      if (!m.license) issues.push(`可选扩展包缺少 license: ${ent.name}`);
+      if (!m.checksum_sha256 || m.checksum_sha256 === "PENDING_CHECKSUM") {
+        issues.push(`可选扩展包缺少有效 checksum_sha256: ${ent.name}`);
+      }
+      if (!contentLicenseText.includes(m.pack_id || ent.name)) {
+        issues.push(`CONTENT-LICENSE.md 未登记可选扩展包: ${m.pack_id || ent.name}`);
+      }
+      const wordsRaw = fs.readFileSync(wPath, "utf8");
+      if (wordsRaw.includes("reading_passage:") || wordsRaw.includes("past_exam:")) {
+        issues.push(`可选扩展包 words.json 存在未剥离来源标识: ${ent.name}`);
+      }
+      const words = JSON.parse(wordsRaw);
+      if (Array.isArray(words)) {
+        const leaked = words.filter(
+          (w) => w.example_status === "redacted_unlicensed" && String(w.example || "").trim() !== "",
+        );
+        if (leaked.length > 0) {
+          issues.push(`可选扩展包存在 ${leaked.length} 条未清空受限例句: ${ent.name}`);
+        }
+      }
+    }
   }
 
   return { ok: issues.length === 0, issues };

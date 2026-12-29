@@ -64,6 +64,35 @@ if (fs.existsSync(packsDir)) {
   }
 }
 
+const optionalPacksDir = path.join(repoRoot, "optional-packs");
+if (fs.existsSync(optionalPacksDir)) {
+  for (const ent of fs.readdirSync(optionalPacksDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const dir = path.join(optionalPacksDir, ent.name);
+    const mPath = path.join(dir, "manifest.json");
+    const aPath = path.join(dir, "rights-audit.json");
+    const wPath = path.join(dir, "words.json");
+    if (!fs.existsSync(mPath) || !fs.existsSync(aPath) || !fs.existsSync(wPath)) continue;
+
+    const manifest = JSON.parse(fs.readFileSync(mPath, "utf8"));
+    const rightsAudit = JSON.parse(fs.readFileSync(aPath, "utf8"));
+    const words = JSON.parse(fs.readFileSync(wPath, "utf8"));
+    manifest.counts = {
+      total_words: words.length,
+      syllabus_words: words.filter((w) => Boolean(w.syllabus_covered)).length,
+      cleared_examples: words.filter((w) => w.example_status === "cleared_original").length,
+      redacted_examples: words.filter((w) => w.example_status === "redacted_unlicensed").length,
+    };
+    const { checksum_sha256: _old, ...manifestNoHash } = manifest;
+    const hash = createHash("sha256")
+      .update(stableStringify({ manifest: manifestNoHash, rightsAudit, words }), "utf8")
+      .digest("hex");
+    manifest.checksum_sha256 = hash;
+    fs.writeFileSync(mPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
+    console.log(`[checksums] Updated optional-packs/${ent.name}/manifest.json -> ${hash.slice(0, 16)}...`);
+  }
+}
+
 // Generate root SHA256SUMS.txt over key deliverables
 const targets = [
   "LICENSE",
@@ -93,6 +122,7 @@ function collectFiles(relDir) {
 }
 
 collectFiles("content-packs");
+collectFiles("optional-packs");
 collectFiles("packages");
 collectFiles("scripts");
 

@@ -1,0 +1,23 @@
+{
+  "pack_id": "english-vocab-5544",
+  "pack_version": "0.1.0",
+  "schema_version": "1.0.0",
+  "subject_group": "english",
+  "title": "考研英语核心 5,544 词（选装词卡包）",
+  "optional_flag": true,
+  "license": "CC-BY-SA-4.0",
+  "source_note": "逐字段核权清洗后的开源选装英语词表（4,447 条原创例句保留，1,097 条未获再分发权例句已清空，独立队列与每日上限，绝不修改心理学主观题掌握度）。",
+  "counts": {
+    "total_words": 5544,
+    "syllabus_words": 4135,
+    "cleared_examples": 4447,
+    "redacted_examples": 1097
+  },
+  "rights": {
+    "allow_display": true,
+    "allow_in_app_forward": true,
+    "allow_external_processing": false,
+    "allow_training": false
+  },
+  "checksum_sha256": "1fb0e96e6871836bea338d6ad74415853d226d5b7fab8f2739cda6288e4c8f95"
+}

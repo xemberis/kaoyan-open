@@ -33,15 +33,27 @@ type Mode = "questions" | "answers";
 type FilterMode = "all" | "rewrite" | "error_tag" | "ids" | "custom";
 type LineSpace = "compact" | "standard" | "wide";
 
+interface PrintPackOption {
+  pack_id: string;
+  title: string;
+  visible_count: number;
+}
+
 export function PrintClient({
   initialItems,
   initialBatchQrSvg,
+  initialBatchQrMultiPack = false,
+  initialAvailablePacks = [],
+  initialPackId = "all",
   initialFilter,
   initialErrorTag,
   initialMaxMinutes,
 }: {
   initialItems: PrintItem[];
   initialBatchQrSvg: string | null;
+  initialBatchQrMultiPack?: boolean;
+  initialAvailablePacks?: PrintPackOption[];
+  initialPackId?: string;
   initialFilter: FilterMode;
   initialErrorTag: string;
   initialMaxMinutes: number;
@@ -49,6 +61,9 @@ export function PrintClient({
   const [mode, setMode] = useState<Mode>("questions");
   const [items, setItems] = useState<PrintItem[]>(initialItems);
   const [batchQrSvg, setBatchQrSvg] = useState<string | null>(initialBatchQrSvg);
+  const [batchQrMultiPack, setBatchQrMultiPack] = useState<boolean>(initialBatchQrMultiPack);
+  const [availablePacks] = useState<PrintPackOption[]>(initialAvailablePacks);
+  const [packId, setPackId] = useState<string>(initialPackId);
   const [filter, setFilter] = useState<FilterMode>(initialFilter);
   const [errorTag, setErrorTag] = useState(initialErrorTag);
   const [maxMinutes, setMaxMinutes] = useState<number>(initialMaxMinutes);
@@ -67,9 +82,16 @@ export function PrintClient({
       : items;
 
   const reloadBundle = useCallback(
-    async (nextFilter: FilterMode, nextTag: string, nextMaxMin: number, customIds?: string[]) => {
+    async (
+      nextFilter: FilterMode,
+      nextTag: string,
+      nextMaxMin: number,
+      customIds?: string[],
+      nextPackId = packId,
+    ) => {
       const qs = new URLSearchParams();
       qs.set("filter", nextFilter);
+      if (nextPackId && nextPackId !== "all") qs.set("pack_id", nextPackId);
       if (nextFilter === "error_tag" && nextTag) qs.set("error_tag", nextTag);
       if (nextFilter === "ids" && customIds && customIds.length > 0) {
         qs.set("ids", customIds.join(","));
@@ -84,9 +106,10 @@ export function PrintClient({
           setSelectedIds(nextItems.map((it) => it.question_id));
         }
         setBatchQrSvg(d.batchQrSvg ?? null);
+        setBatchQrMultiPack(Boolean(d.batchQrMultiPack));
       }
     },
-    [],
+    [packId],
   );
 
   async function downloadFile(format: "pdf" | "docx") {
@@ -97,6 +120,7 @@ export function PrintClient({
       qs.set("format", format);
       qs.set("mode", mode);
       qs.set("filter", filter === "ids" ? "ids" : filter);
+      if (packId && packId !== "all") qs.set("pack_id", packId);
       if (filter === "ids") qs.set("ids", selectedIds.join(","));
       if (filter === "error_tag" && errorTag) qs.set("error_tag", errorTag);
       if (maxMinutes > 0) qs.set("max_minutes", String(maxMinutes));
@@ -152,6 +176,25 @@ export function PrintClient({
               { value: "answers", label: "答案与量规册" },
             ]}
           />
+          {availablePacks.length > 1 && (
+            <select
+              aria-label="按内容包导出"
+              className="select select-sm"
+              value={packId}
+              onChange={(e) => {
+                const np = e.target.value;
+                setPackId(np);
+                void reloadBundle(filter, errorTag, maxMinutes, undefined, np);
+              }}
+            >
+              <option value="all">全部专题</option>
+              {availablePacks.map((pk) => (
+                <option key={pk.pack_id} value={pk.pack_id}>
+                  {pk.title}（{pk.visible_count} 题）
+                </option>
+              ))}
+            </select>
+          )}
           <select
             aria-label="筛选范围"
             className="select select-sm"
@@ -328,7 +371,9 @@ export function PrintClient({
             {mode === "questions" && batchQrSvg && visibleItems.length > 0 && (
               <div className="print-head-qr">
                 <div className="stack-sm" style={{ textAlign: "right" }}>
-                  <strong className="text-xs" style={{ color: "#1d2128" }}>本卷统一核对码</strong>
+                  <strong className="text-xs" style={{ color: "#1d2128" }}>
+                    {batchQrMultiPack ? "跨包统一离线核对码" : "本卷统一核对码"}
+                  </strong>
                   <span className="print-meta">扫一次核对全部 {visibleItems.length} 题</span>
                 </div>
                 <div className="qr-frame" dangerouslySetInnerHTML={{ __html: batchQrSvg }} />

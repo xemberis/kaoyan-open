@@ -6,6 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Callout,
   Disclosure,
+  EmptyState,
   PageHeader,
   Section,
   Toast,
@@ -422,35 +423,60 @@ export function QrClient({
             onChange={(e) => setManualQuery(e.target.value)}
             placeholder="输入题干关键词快速筛选（例如：重测、系统误差、效度）…"
           />
-          <div className="directory-list">
-            {initialFallbackQuestions
-              .filter(
-                (fq) =>
-                  !manualQuery.trim() ||
-                  fq.stem_preview.includes(manualQuery.trim()) ||
-                  fq.question_id.toLowerCase().includes(manualQuery.trim().toLowerCase()),
-              )
-              .map((fq, i) => (
-                <div key={fq.question_id} className="directory-list-row">
-                  <span className="rubric-num">{i + 1}</span>
-                  <span className="text-sm grow">
-                    <InlineMathText text={cleanText(fq.stem_preview)} />…
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      const quickPayload = `KYOPEN1|${fq.pack_id}|${fq.pack_version}|${fq.question_id}|rubric-rel-v1|`;
-                      setPayload(quickPayload);
-                      setQrTab("scan");
-                      void resolve(quickPayload);
-                    }}
-                  >
-                    核对此题
-                  </button>
+          {(() => {
+            const matched = initialFallbackQuestions.filter(
+              (fq) =>
+                !manualQuery.trim() ||
+                fq.stem_preview.includes(manualQuery.trim()) ||
+                fq.question_id.toLowerCase().includes(manualQuery.trim().toLowerCase()),
+            );
+            if (matched.length === 0) {
+              return (
+                <div className="surface surface-pad">
+                  <EmptyState
+                    art="tray"
+                    title="没有找到匹配的题目"
+                    description="换一个更短的关键词试试，或清空搜索框查看全部可见题。"
+                    action={
+                      manualQuery.trim() ? (
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => setManualQuery("")}
+                        >
+                          清空筛选
+                        </button>
+                      ) : undefined
+                    }
+                  />
                 </div>
-              ))}
-          </div>
+              );
+            }
+            return (
+              <div className="directory-list">
+                {matched.map((fq, i) => (
+                  <div key={fq.question_id} className="directory-list-row">
+                    <span className="rubric-num">{i + 1}</span>
+                    <span className="text-sm grow" style={{ minWidth: 0, overflowWrap: "anywhere" }}>
+                      <InlineMathText text={cleanText(fq.stem_preview)} />…
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => {
+                        const quickPayload = `KYOPEN1|${fq.pack_id}|${fq.pack_version}|${fq.question_id}|rubric-rel-v1|`;
+                        setPayload(quickPayload);
+                        setQrTab("scan");
+                        void resolve(quickPayload);
+                      }}
+                    >
+                      核对此题
+                    </button>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
         </Section>
       )}
 

@@ -16,6 +16,7 @@ export type EventSource =
   | "reading_flag"
   | "note_diff"
   | "objective_distractor"
+  | "objective_correct"
   | "vocab_card_review"
   | "subjective_attempt"
   | "mock_exam"
@@ -308,6 +309,21 @@ export interface ExportBundle {
     point_reminders?: PointReminderRecord[];
     study_sessions_log: Record<string, unknown>[];
     app_settings: Record<string, unknown>[];
+    vocab_progress?: Record<string, unknown>[];
+    custom_pack?: {
+      pack: Record<string, unknown> | null;
+      concepts: Record<string, unknown>[];
+      question_families: Record<string, unknown>[];
+      question_items: Record<string, unknown>[];
+      rubric_points: Record<string, unknown>[];
+      sealed_variants_envelope?: {
+        alg: "aes-256-gcm";
+        salt: string;
+        iv: string;
+        tag: string;
+        ciphertext: string;
+      };
+    };
   };
   checksum_sha256: string;
 }
@@ -331,6 +347,8 @@ export interface RestorePreviewResult {
     conflicts?: number;
     reminders?: number;
     settings?: number;
+    vocab_progress?: number;
+    custom_questions?: number;
   };
   notesPreview: Array<{
     note_id: string;

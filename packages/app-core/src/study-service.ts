@@ -7,26 +7,10 @@ import {
 } from "@kaoyan-open/kernel-schema";
 import {
   DEFAULT_USER_ALIAS,
+  comparePackChapterOrder,
   getAppSettings,
   getEffectiveNow,
 } from "./runtime";
-
-function chapterSortKey(chapter: string): number {
-  const m = chapter.match(/第\s*(\d+)/);
-  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
-}
-
-function compareChapterOrder(
-  a: { chapter: string; concept_id: string },
-  b: { chapter: string; concept_id: string },
-): number {
-  const ka = chapterSortKey(a.chapter);
-  const kb = chapterSortKey(b.chapter);
-  if (ka !== kb) return ka - kb;
-  const cmp = a.chapter.localeCompare(b.chapter, "zh-CN");
-  if (cmp !== 0) return cmp;
-  return a.concept_id.localeCompare(b.concept_id);
-}
 
 export function getStudySnapshot(db: Database.Database, userAlias = DEFAULT_USER_ALIAS) {
   const settings = getAppSettings(db);
@@ -153,17 +137,37 @@ export function getStudySnapshot(db: Database.Database, userAlias = DEFAULT_USER
         mastery_summary: masteryByConcept.get(cid) ?? null,
       };
     })
-    .sort(compareChapterOrder);
+    .sort((a, b) =>
+      comparePackChapterOrder(
+        { pack_id: a.pack_id, chapter: a.chapter, id: a.concept_id, demo_placeholder: a.demo_placeholder },
+        { pack_id: b.pack_id, chapter: b.chapter, id: b.concept_id, demo_placeholder: b.demo_placeholder },
+      ),
+    );
 
   const notes = db
     .prepare("SELECT * FROM user_notes WHERE user_alias = ? ORDER BY updated_at DESC")
     .all(userAlias);
+
+  const packSummaries = packs.map((p) => {
+    const packConcepts = concepts.filter((c) => c.pack_id === p.pack_id);
+    const practicedCount = packConcepts.filter((c) => Boolean(c.mastery_summary)).length;
+    return {
+      pack_id: p.pack_id,
+      title: p.title,
+      pack_version: p.pack_version,
+      subject_group: p.subject_group,
+      demo_placeholder: Boolean(p.demo_placeholder),
+      concept_count: packConcepts.length,
+      practiced_count: practicedCount,
+    };
+  });
 
   return {
     active_exam_scope_id: settings.active_exam_scope_id,
     scopes,
     concepts,
     notes,
+    packs: packSummaries,
     enabledPackCount: packs.length,
   };
 }

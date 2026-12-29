@@ -46,6 +46,22 @@ export function cleanText(text: string | null | undefined): string {
   return text.replace(/^\s*【[^】]{1,24}】\s*/, "");
 }
 
+/** 解析客观题选项：支持 A./B、/C) 等前缀，也兼容无字母前缀时按索引回退为 A/B/C/D。 */
+export function parseObjectiveOption(
+  opt: string,
+  index: number,
+): { letter: string; body: string } {
+  const trimmed = String(opt ?? "").trim();
+  const m = trimmed.match(/^([A-Z])(?:[\s.．、:：)）]+(.*))$/i);
+  if (m) {
+    return { letter: m[1].toUpperCase(), body: m[2].trim() };
+  }
+  return {
+    letter: String.fromCharCode(65 + Math.max(0, Math.min(25, index))),
+    body: trimmed,
+  };
+}
+
 /** 是否带有内部演示标签（用于显示一个克制的「示例内容」小标签）。 */
 export function isDemoText(text: string | null | undefined): boolean {
   return Boolean(text && /^\s*【[^】]*演示[^】]*】/.test(text));

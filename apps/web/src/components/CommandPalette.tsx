@@ -15,9 +15,21 @@ export interface PaletteCommand {
 }
 
 interface SearchResults {
-  concepts: Array<{ concept_id: string; title: string; chapter: string }>;
+  concepts: Array<{
+    concept_id: string;
+    title: string;
+    chapter: string;
+    pack_id?: string;
+    pack_title?: string;
+  }>;
   notes: Array<{ note_id: string; concept_id: string | null; title: string; snippet: string }>;
-  questions: Array<{ question_id: string; stem: string; role: string }>;
+  questions: Array<{
+    question_id: string;
+    stem: string;
+    role: string;
+    pack_id?: string;
+    pack_title?: string;
+  }>;
 }
 
 type PaletteCategory = "all" | "concepts" | "questions" | "notes";
@@ -100,11 +112,16 @@ export function CommandPalette({
 
     if (!q || !remote) return base;
 
+    const distinctPacks = new Set(
+      [...remote.concepts.map((c) => c.pack_id), ...remote.questions.map((q) => q.pack_id)].filter(Boolean),
+    );
+    const showPackPrefix = distinctPacks.size > 1;
+
     const conceptsList: PaletteCommand[] = remote.concepts.map((c) => ({
       id: `fts-concept-${c.concept_id}`,
       group: "考点速查（离线全文检索）",
       label: c.title,
-      hint: c.chapter,
+      hint: showPackPrefix && c.pack_title ? `${c.pack_title} · ${c.chapter}` : c.chapter,
       Icon: IconBook,
       run: () => router.push(`/study?concept_id=${encodeURIComponent(c.concept_id)}`),
     }));
@@ -125,7 +142,12 @@ export function CommandPalette({
       id: `fts-q-${item.question_id}`,
       group: "可见题目",
       label: item.stem.slice(0, 46) + (item.stem.length > 46 ? "…" : ""),
-      hint: item.role === "sealed_variant" ? "已解锁复测题" : item.question_id,
+      hint:
+        item.role === "sealed_variant"
+          ? "已解锁复测题"
+          : showPackPrefix && item.pack_title
+            ? `${item.pack_title} · ${item.question_id}`
+            : item.question_id,
       Icon: IconPen,
       run: () => router.push(`/practice?question_id=${encodeURIComponent(item.question_id)}`),
     }));
@@ -174,13 +196,13 @@ export function CommandPalette({
 
   return (
     <div
-      className="palette-backdrop"
+      className="palette-backdrop palette-backdrop--instant"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className="palette"
+        className="palette palette--instant"
         role="dialog"
         aria-modal="true"
         aria-label="快速跳转命令面板"

@@ -360,7 +360,16 @@ export function MockExamRunner({
                         disabled={d.judged || judgingQid === d.question_id}
                         onClick={() => void submitSubjectiveGrading(d)}
                       >
-                        {d.judged ? "已核定入账 ✓" : judgingQid === d.question_id ? "正在保存…" : "核定本题并安排复测"}
+                        {d.judged ? (
+                          <>
+                            <IconCheck size={13} />
+                            已核定入账
+                          </>
+                        ) : judgingQid === d.question_id ? (
+                          "正在保存…"
+                        ) : (
+                          "核定本题并安排复测"
+                        )}
                       </button>
                     </div>
                   </div>

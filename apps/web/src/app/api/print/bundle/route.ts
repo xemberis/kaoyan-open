@@ -14,6 +14,7 @@ export async function GET(request: Request) {
       ? filterParam
       : "all";
   const errorTag = searchParams.get("error_tag");
+  const packId = searchParams.get("pack_id");
   const idsParam = searchParams.get("ids");
   const ids = idsParam ? idsParam.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
   const maxMinRaw = searchParams.get("max_minutes");
@@ -22,6 +23,7 @@ export async function GET(request: Request) {
   return NextResponse.json(
     getPrintBundle(getDb(), {
       filter,
+      packId,
       errorTag,
       ids,
       maxMinutes: Number.isFinite(maxMinutes) && (maxMinutes ?? 0) > 0 ? maxMinutes : null,

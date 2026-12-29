@@ -9,7 +9,9 @@ import {
   buildBookletDocxBuffer,
   buildBookletPrintHtml,
   decodeBatchQrPayload,
+  decodeMultiPackBatchQrPayload,
   encodeBatchQrPayload,
+  encodeMultiPackBatchQrPayload,
   encodeQuestionQrPayload,
   renderQrSvg,
   resolveBatchQrLocally,
@@ -28,6 +30,7 @@ export function getPrintBundle(
   options: {
     userAlias?: string;
     filter?: "all" | "rewrite" | "error_tag" | "ids" | "custom";
+    packId?: string | null;
     errorTag?: string | null;
     ids?: string[];
     maxMinutes?: number | null;
@@ -37,11 +40,24 @@ export function getPrintBundle(
   const clock = getEffectiveNow(db);
 
   // ONLY visible (non-sealed or already-unlocked) questions
-  let visible = listVisibleQuestions(db, {
+  const allVisible = listVisibleQuestions(db, {
     userAlias,
     now: clock.now,
     includeMicroChecks: false,
   });
+
+  const enabledPacks = listInstalledPacks(db).filter((p) => p.enabled === 1);
+  const packTitleById = new Map(enabledPacks.map((p) => [p.pack_id, p.title]));
+  const availablePacks = enabledPacks.map((p) => ({
+    pack_id: p.pack_id,
+    title: p.title,
+    visible_count: allVisible.filter((q) => q.pack_id === p.pack_id).length,
+  }));
+
+  let visible = allVisible;
+  if (options.packId && options.packId !== "all") {
+    visible = visible.filter((q) => q.pack_id === options.packId);
+  }
 
   if (options.filter === "custom") {
     visible = visible.filter((q) => q.pack_id === "user-notes-custom");
@@ -64,9 +80,7 @@ export function getPrintBundle(
           .all(userAlias) as Array<{ concept_id: string }>
       ).map((r) => r.concept_id),
     );
-    if (unrecoveredConceptIds.size > 0) {
-      visible = visible.filter((q) => unrecoveredConceptIds.has(q.concept_id));
-    }
+    visible = visible.filter((q) => unrecoveredConceptIds.has(q.concept_id));
   } else if (options.filter === "error_tag" && options.errorTag) {
     const taggedQuestionIds = new Set(
       (
@@ -114,6 +128,13 @@ export function getPrintBundle(
     }
   }
 
+  const conceptChapterById = new Map<string, string>();
+  for (const c of db
+    .prepare("SELECT concept_id, chapter FROM concepts")
+    .all() as Array<{ concept_id: string; chapter: string }>) {
+    conceptChapterById.set(c.concept_id, c.chapter);
+  }
+
   const items = visible.map((q) => {
     const rubrics = (rubricsByQuestion.get(q.question_id) ?? []).map((r) => ({
       stable_point_id: String(r.stable_point_id),
@@ -126,7 +147,7 @@ export function getPrintBundle(
     }));
 
     const packVersion = packVersions.get(q.pack_id) ?? "0.1.0";
-    const qrPayload = encodeQuestionQrPayload({
+    let qrPayload = encodeQuestionQrPayload({
       v: 1,
       packId: q.pack_id,
       packVersion,
@@ -134,15 +155,40 @@ export function getPrintBundle(
       rubricVersion: q.rubric_version,
       pointIds: rubrics.map((r) => r.stable_point_id),
     });
-    const qrSvg = renderQrSvg(qrPayload, {
-      sizePx: 112,
-      marginModules: 4,
-      ariaLabel: `题目 ${q.question_id} 离线定位码`,
-    });
+    let qrSvg = "";
+    try {
+      qrSvg = renderQrSvg(qrPayload, {
+        sizePx: 112,
+        marginModules: 4,
+        ariaLabel: `题目 ${q.question_id} 离线定位码`,
+      });
+    } catch {
+      // Long rubric fallback: omit pointIds list (local /qr loads full rubrics by question_id)
+      qrPayload = encodeQuestionQrPayload({
+        v: 1,
+        packId: q.pack_id,
+        packVersion,
+        questionId: q.question_id,
+        rubricVersion: q.rubric_version,
+        pointIds: [],
+      });
+      try {
+        qrSvg = renderQrSvg(qrPayload, {
+          sizePx: 112,
+          marginModules: 4,
+          ariaLabel: `题目 ${q.question_id} 精简离线定位码`,
+        });
+      } catch {
+        // Ultra-long fallback: allow normal printing with manual question-id check
+        qrSvg = "";
+      }
+    }
 
     return {
       question_id: q.question_id,
       pack_id: q.pack_id,
+      pack_title: packTitleById.get(q.pack_id) ?? q.pack_id,
+      chapter: conceptChapterById.get(q.concept_id) ?? "",
       pack_version: packVersion,
       question_version: q.question_version,
       rubric_version: q.rubric_version,
@@ -155,23 +201,53 @@ export function getPrintBundle(
     };
   });
 
-  // Single unified Batch QR code for the entire booklet (replaces tedious per-question scanning!)
+  // Single unified Batch QR code for the entire booklet:
+  // v1 KYOPEN1B for single-pack booklets, v2 KYOPEN2B for multi-pack booklets!
   let batchQrPayload: string | null = null;
   let batchQrSvg: string | null = null;
+  let batchQrMultiPack = false;
   if (items.length > 0) {
-    const first = items[0];
-    batchQrPayload = encodeBatchQrPayload({
-      v: 1,
-      packId: first.pack_id,
-      packVersion: first.pack_version,
-      rubricVersion: first.rubric_version,
-      questionIds: items.map((it) => it.question_id),
-    });
-    batchQrSvg = renderQrSvg(batchQrPayload, {
-      sizePx: 112,
-      marginModules: 4,
-      ariaLabel: `本卷全部 ${items.length} 题统一离线核对码`,
-    });
+    const grouped = new Map<string, { packId: string; packVersion: string; questionIds: string[] }>();
+    for (const it of items) {
+      const existing = grouped.get(it.pack_id);
+      if (existing) {
+        existing.questionIds.push(it.question_id);
+      } else {
+        grouped.set(it.pack_id, {
+          packId: it.pack_id,
+          packVersion: it.pack_version,
+          questionIds: [it.question_id],
+        });
+      }
+    }
+    if (grouped.size === 1) {
+      const first = items[0];
+      batchQrPayload = encodeBatchQrPayload({
+        v: 1,
+        packId: first.pack_id,
+        packVersion: first.pack_version,
+        rubricVersion: first.rubric_version,
+        questionIds: items.map((it) => it.question_id),
+      });
+    } else {
+      batchQrMultiPack = true;
+      batchQrPayload = encodeMultiPackBatchQrPayload({
+        v: 2,
+        groups: [...grouped.values()],
+      });
+    }
+    try {
+      batchQrSvg = renderQrSvg(batchQrPayload, {
+        sizePx: 112,
+        marginModules: 4,
+        ariaLabel: batchQrMultiPack
+          ? `本卷跨 ${grouped.size} 个内容包共 ${items.length} 题统一离线核对码`
+          : `本卷全部 ${items.length} 题统一离线核对码`,
+      });
+    } catch {
+      // Gracefully omit header batch QR if an ultra-large cross-pack booklet exceeds QR V15 byte capacity
+      batchQrSvg = null;
+    }
   }
 
   return {
@@ -180,6 +256,8 @@ export function getPrintBundle(
     estimated_minutes: items.length * 8,
     batchQrPayload,
     batchQrSvg,
+    batchQrMultiPack,
+    availablePacks,
     items,
   };
 }
@@ -190,6 +268,7 @@ export function buildExportBooklet(
     format: "docx" | "html";
     mode: "questions" | "answers";
     filter?: "all" | "rewrite" | "error_tag" | "ids" | "custom";
+    packId?: string | null;
     errorTag?: string | null;
     ids?: string[];
     maxMinutes?: number | null;
@@ -201,6 +280,7 @@ export function buildExportBooklet(
   const bundle = getPrintBundle(db, {
     userAlias: options.userAlias,
     filter: options.filter,
+    packId: options.packId,
     errorTag: options.errorTag,
     ids: options.ids,
     maxMinutes: options.maxMinutes,
@@ -255,7 +335,8 @@ export function resolveQrPayload(
         .prepare(
           `SELECT sealed_question_id FROM retest_schedules
            WHERE user_alias = ? AND sealed_question_id IS NOT NULL
-             AND (window_start_at <= ? OR status = 'completed')`,
+             AND window_start_at <= ?
+             AND status IN ('scheduled', 'dispatched', 'completed')`,
         )
         .all(userAlias, clock.now) as Array<{ sealed_question_id: string }>
     ).map((r) => r.sealed_question_id),
@@ -291,8 +372,8 @@ export function resolveQrPayload(
       stem_preview: q.stem.slice(0, 60),
     }));
 
-  // Support unified Batch QR (KYOPEN1B|...) alongside single-question QR (KYOPEN1|...)
-  if (decodeBatchQrPayload(payload ?? "")) {
+  // Support unified Batch QR (KYOPEN1B|... & KYOPEN2B|...) alongside single-question QR (KYOPEN1|...)
+  if (decodeBatchQrPayload(payload ?? "") || decodeMultiPackBatchQrPayload(payload ?? "")) {
     const batchRes = resolveBatchQrLocally(payload ?? "", packs, index);
     const batchItems = batchRes.questions.map((q) => ({
       question: q,

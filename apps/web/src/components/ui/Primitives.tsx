@@ -354,7 +354,7 @@ export function MiniBar({
 export function Ring({
   value,
   size = 132,
-  stroke = 9,
+  stroke = 7,
   color = "#ffffff",
   trackClass = "ring-track",
   children,

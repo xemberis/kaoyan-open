@@ -1,0 +1,49 @@
+{
+  "pack_id": "english-vocab-5544",
+  "audit_version": "1.0.0",
+  "audited_at": "2026-12-29",
+  "license": "CC-BY-SA-4.0",
+  "policy": "逐字段核权清洗：仅保留原创/AI原创与事实性词典基础字段；所有来自阅读原文摘录或真题原句的例句一律清空，且彻底剥离个人学习记录。",
+  "totals": {
+    "total_words": 5544,
+    "syllabus_words": 4135,
+    "cleared_examples": 4447,
+    "redacted_examples": 1097
+  },
+  "fields": {
+    "example_source": {
+      "policy": "保留原创生成与基础种子例句，清空所有阅读摘录与真题原句",
+      "breakdown": {
+        "original_generated_or_seed": 4447,
+        "redacted_reading_excerpt": 1048,
+        "redacted_exam_excerpt": 49
+      }
+    },
+    "part_of_speech_source": {
+      "policy": "保留事实性词性标注",
+      "breakdown": {
+        "cleared_lexical_pos": 5544
+      }
+    },
+    "phonetic_source": {
+      "policy": "保留标准英式 IPA 音标",
+      "breakdown": {
+        "cleared_ipa_phonetic": 5544
+      }
+    },
+    "word_root_source": {
+      "policy": "保留原创词根词源说明",
+      "breakdown": {
+        "cleared_authored_etymology": 5544
+      }
+    },
+    "synonyms_source": {
+      "policy": "保留原创近义词集合",
+      "breakdown": {
+        "cleared_authored_synonyms": 5544
+      }
+    }
+  },
+  "personal_progress_stripped": true,
+  "psychology_ledger_isolated": true
+}

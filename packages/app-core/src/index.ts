@@ -8,3 +8,4 @@ export * from "./search-service";
 export * from "./print-qr-service";
 export * from "./tools-service";
 export * from "./note-gen-service";
+export * from "./vocab-service";

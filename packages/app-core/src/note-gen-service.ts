@@ -1,16 +1,22 @@
 import type Database from "better-sqlite3";
 import { createHash, randomUUID } from "node:crypto";
 import {
+  SYLLABUS_TOPIC_PRESETS,
+  auditNoteGenerationDraft,
   buildNoteGenerationMessages,
+  buildTopicGenerationMessages,
   estimateTokensAndCost,
   evaluateOutboundConsent,
   executeSingleTurnByok,
   extractConceptsFromNoteText,
   generateOfflineLocalDraft,
+  generateOfflineTopicDraft,
   loadByokSecret,
   parseNoteGenerationOutput,
   validateByokEndpoint,
   type NoteGenerationDraftResult,
+  type TopicDifficulty,
+  type TopicFocusMode,
 } from "@kaoyan-open/byok-client";
 import {
   SUPPORTED_SCHEMA_VERSION,
@@ -266,6 +272,37 @@ export function getNoteStudioSnapshot(
     updated_at: number;
   }>;
 
+  const installedConceptTopics = db
+    .prepare(
+      `SELECT c.concept_id, c.title, c.chapter
+       FROM concepts c
+       JOIN content_packs p ON p.pack_id = c.pack_id
+       WHERE p.enabled = 1 AND c.pack_id != ?
+       ORDER BY p.demo_placeholder ASC, c.concept_id ASC
+       LIMIT 40`,
+    )
+    .all(USER_CUSTOM_PACK_ID) as Array<{
+    concept_id: string;
+    title: string;
+    chapter: string;
+  }>;
+
+  const weakTopics = db
+    .prepare(
+      `SELECT l.concept_id, COALESCE(c.title, l.concept_id) AS title, MAX(l.m_score) AS m_score
+       FROM mastery_ledger l
+       LEFT JOIN concepts c ON c.concept_id = l.concept_id
+       WHERE l.user_alias = ? AND l.effective_m > 0
+       GROUP BY l.concept_id
+       ORDER BY m_score DESC
+       LIMIT 8`,
+    )
+    .all(DEFAULT_USER_ALIAS) as Array<{
+    concept_id: string;
+    title: string;
+    m_score: number;
+  }>;
+
   return {
     scopeLabel: scopeRow
       ? `${scopeRow.year} · ${scopeRow.school_name}`
@@ -279,6 +316,14 @@ export function getNoteStudioSnapshot(
     isLocalLoopback: ep.isLocalLoopback,
     savedSets: listUserGeneratedSets(db),
     userNotes,
+    topicPresets: SYLLABUS_TOPIC_PRESETS.map((p) => ({
+      id: p.id,
+      discipline: p.discipline,
+      title: p.title,
+      summary_seed: p.summary_seed,
+    })),
+    installedConceptTopics,
+    weakTopics,
   };
 }
 
@@ -293,6 +338,10 @@ export async function handleNoteGeneration(
       | "generate_offline"
       | "save_to_library"
       | "delete_set";
+    sourceMode?: "note" | "topic";
+    topicList?: string[];
+    topicFocus?: TopicFocusMode;
+    difficulty?: TopicDifficulty;
     rawText?: string;
     fileName?: string;
     bookEdition?: string;
@@ -333,6 +382,17 @@ export async function handleNoteGeneration(
         (draft.objective_exercises?.length ?? 0) === 0)
     ) {
       throw new Error("没有可保存的标准化笔记或习题，请先生成预览。");
+    }
+
+    // Server-side hard anti-hallucination gate before persisting into user library
+    const guardAudit = auditNoteGenerationDraft(draft);
+    if (!guardAudit.passed) {
+      return {
+        ok: false,
+        blockedByGuard: true,
+        guardAudit,
+        error: `入库前防幻觉核查未通过（命中 ${guardAudit.findings.map((f) => f.ruleId).join("、")}），请先修正高危心理学口误后再保存。`,
+      };
     }
 
     const clock = getEffectiveNow(db);
@@ -600,41 +660,79 @@ export async function handleNoteGeneration(
     };
   }
 
+  const sourceMode = body.sourceMode === "topic" ? "topic" : "note";
   const rawText = (body.rawText ?? "").trim();
-  const extracted = extractConceptsFromNoteText(rawText, body.fileName);
+  const topicList = Array.from(
+    new Set((body.topicList ?? []).map((t) => String(t).trim()).filter(Boolean)),
+  ).slice(0, 12);
+  const topicFocus: TopicFocusMode = body.topicFocus ?? "balanced";
+  const difficulty: TopicDifficulty = body.difficulty ?? "exam_standard";
+
+  const extracted =
+    sourceMode === "topic"
+      ? topicList.map((title, idx) => ({
+          id: `topic-${idx + 1}`,
+          title,
+          excerpt: title,
+          charCount: title.length,
+          hasFormula: false,
+          formulas: [],
+          suggestedSelected: true,
+        }))
+      : extractConceptsFromNoteText(rawText, body.fileName);
+
   const selectedConcepts =
-    body.selectedConcepts && body.selectedConcepts.length > 0
-      ? body.selectedConcepts
-      : extracted.filter((c) => c.suggestedSelected).map((c) => c.title);
+    sourceMode === "topic"
+      ? topicList
+      : body.selectedConcepts && body.selectedConcepts.length > 0
+        ? body.selectedConcepts
+        : extracted.filter((c) => c.suggestedSelected).map((c) => c.title);
   const questionCount = body.questionCount ?? 4;
   const includeSubjective = body.includeSubjective ?? true;
   const includeObjective = body.includeObjective ?? true;
   const bookEdition = (body.bookEdition || "").trim() || studio.defaultBookEdition;
 
-  const messages = buildNoteGenerationMessages({
-    rawText,
-    selectedConcepts,
-    bookEdition,
-    scopeLabel: studio.scopeLabel,
-    questionCount,
-    includeSubjective,
-    includeObjective,
-  });
+  const messages =
+    sourceMode === "topic"
+      ? buildTopicGenerationMessages({
+          topicList: selectedConcepts,
+          bookEdition,
+          scopeLabel: studio.scopeLabel,
+          topicFocus,
+          difficulty,
+          questionCount,
+          includeSubjective,
+          includeObjective,
+        })
+      : buildNoteGenerationMessages({
+          rawText,
+          selectedConcepts,
+          bookEdition,
+          scopeLabel: studio.scopeLabel,
+          questionCount,
+          includeSubjective,
+          includeObjective,
+        });
 
   if (body.action === "extract") {
+    if (sourceMode === "topic" && selectedConcepts.length === 0) {
+      throw new Error("请先勾选或输入至少 1 个心理学考点/主题");
+    }
+    const promptCombined = `${messages[0].content}\n\n${messages[1].content}`;
     const estimate = estimateTokensAndCost(
-      rawText,
+      sourceMode === "topic" ? promptCombined : rawText,
       settings.byok_endpoint_url,
       settings.byok_provider,
     );
     return {
       ok: true,
+      sourceMode,
       extracted,
-      charCount: rawText.length,
+      charCount: sourceMode === "topic" ? promptCombined.length : rawText.length,
       scopeLabel: studio.scopeLabel,
       bookEdition,
       estimate,
-      promptText: `${messages[0].content}\n\n${messages[1].content}`,
+      promptText: promptCombined,
     };
   }
 
@@ -645,12 +743,20 @@ export async function handleNoteGeneration(
       offlineMode: settings.byok_offline_mode,
       hasConfiguredKey: Boolean(secret?.apiKey),
       userConfirmed: Boolean(body.userConfirmed),
-      contentPackAllowExternal: true, // Strictly user's own uploaded/pasted notes
-      sourceLabel: body.fileName ? `用户上传笔记：${body.fileName}` : "用户粘贴笔记",
+      contentPackAllowExternal: true, // Strictly user's own notes or user-picked topic titles (never protected pack text)
+      sourceLabel:
+        sourceMode === "topic"
+          ? "按主题/考点出题（免笔记，仅发主题标题）"
+          : body.fileName
+            ? `用户上传笔记：${body.fileName}`
+            : "用户粘贴笔记",
       conceptIds: selectedConcepts,
       selectedScope: settings.active_exam_scope_id,
-      fields: ["user_uploaded_notes", "selected_concept_titles", "book_edition"],
-      payloadText: rawText,
+      fields:
+        sourceMode === "topic"
+          ? ["selected_topic_titles", "exam_scope", "book_edition", "topic_focus", "difficulty"]
+          : ["user_uploaded_notes", "selected_concept_titles", "book_edition"],
+      payloadText: sourceMode === "topic" ? messages[1].content : rawText,
       provider: settings.byok_provider,
       endpointUrl: settings.byok_endpoint_url,
       model: settings.byok_model,
@@ -664,6 +770,27 @@ export async function handleNoteGeneration(
   }
 
   if (body.action === "generate_offline") {
+    if (sourceMode === "topic") {
+      if (selectedConcepts.length === 0) {
+        throw new Error("请先勾选或输入至少 1 个心理学考点/主题");
+      }
+      const draft = generateOfflineTopicDraft({
+        topicList: selectedConcepts,
+        bookEdition,
+        topicFocus,
+        difficulty,
+        questionCount,
+        includeSubjective,
+        includeObjective,
+      });
+      return {
+        ok: true,
+        mode: "offline_topic",
+        draft,
+        guardAudit: auditNoteGenerationDraft(draft),
+        promptText: `${messages[0].content}\n\n${messages[1].content}`,
+      };
+    }
     if (!rawText) throw new Error("请先上传笔记文件或粘贴笔记内容");
     const draft = generateOfflineLocalDraft({
       rawText,
@@ -678,6 +805,7 @@ export async function handleNoteGeneration(
       ok: true,
       mode: "offline",
       draft,
+      guardAudit: auditNoteGenerationDraft(draft),
       promptText: `${messages[0].content}\n\n${messages[1].content}`,
     };
   }
@@ -688,28 +816,46 @@ export async function handleNoteGeneration(
     const draft = parseNoteGenerationOutput(
       aiOut,
       extracted,
-      body.fileName ? `用户笔记（${body.fileName}）` : "用户自有笔记",
+      sourceMode === "topic"
+        ? "免笔记按主题出题（外部 AI）"
+        : body.fileName
+          ? `用户笔记（${body.fileName}）`
+          : "用户自有笔记",
     );
     return {
       ok: true,
-      mode: "imported_ai",
+      mode: sourceMode === "topic" ? "imported_ai_topic" : "imported_ai",
       draft,
+      guardAudit: auditNoteGenerationDraft(draft),
     };
   }
 
   if (body.action === "generate_byok") {
-    if (!rawText) throw new Error("请先上传笔记文件或粘贴笔记内容");
+    if (sourceMode === "topic" && selectedConcepts.length === 0) {
+      throw new Error("请先勾选或输入至少 1 个心理学考点/主题");
+    }
+    if (sourceMode === "note" && !rawText) {
+      throw new Error("请先上传笔记文件或粘贴笔记内容");
+    }
     const runRes = await executeSingleTurnByok(
       {
         byokEnabled: settings.byok_enabled,
         offlineMode: settings.byok_offline_mode,
         userConfirmed: Boolean(body.userConfirmed),
-        contentPackAllowExternal: true, // User's own notes only
-        sourceLabel: body.fileName ? `用户笔记：${body.fileName}` : "用户自有笔记",
+        contentPackAllowExternal: true, // Strictly user's own notes or topic titles only
+        sourceLabel:
+          sourceMode === "topic"
+            ? "免笔记按主题出题（仅发主题标题）"
+            : body.fileName
+              ? `用户笔记：${body.fileName}`
+              : "用户自有笔记",
         conceptIds: selectedConcepts,
         selectedScope: settings.active_exam_scope_id,
-        fields: ["user_uploaded_notes", "selected_concept_titles", "book_edition"],
-        payloadText: rawText,
+        fields:
+          sourceMode === "topic"
+            ? ["selected_topic_titles", "exam_scope", "book_edition", "topic_focus", "difficulty"]
+            : ["user_uploaded_notes", "selected_concept_titles", "book_edition"],
+        payloadText: sourceMode === "topic" ? messages[1].content : rawText,
         provider: settings.byok_provider,
         endpointUrl: settings.byok_endpoint_url,
         model: settings.byok_model,
@@ -735,13 +881,18 @@ export async function handleNoteGeneration(
     const draft = parseNoteGenerationOutput(
       runRes.outputText,
       extracted,
-      body.fileName ? `用户笔记（${body.fileName}）` : "用户自有笔记",
+      sourceMode === "topic"
+        ? "免笔记按主题出题（BYOK）"
+        : body.fileName
+          ? `用户笔记（${body.fileName}）`
+          : "用户自有笔记",
     );
     return {
       ok: true,
       executed: true,
-      mode: "byok",
+      mode: sourceMode === "topic" ? "byok_topic" : "byok",
       draft,
+      guardAudit: auditNoteGenerationDraft(draft),
       disclosure: runRes.disclosure,
     };
   }

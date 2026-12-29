@@ -36,6 +36,15 @@ export function validateByokEndpoint(rawUrl: string): EndpointValidationResult {
     };
   }
 
+  if (parsed.search || parsed.hash) {
+    return {
+      valid: false,
+      isLocalLoopback: false,
+      normalizedUrl: "",
+      reason: "端点 URL 禁止附带查询参数或片段（请将密钥填入独立密钥框）",
+    };
+  }
+
   const host = parsed.hostname.toLowerCase();
   const isLocal = host === "127.0.0.1" || host === "localhost" || host === "[::1]";
 

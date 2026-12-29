@@ -47,6 +47,7 @@ export interface AppRuntimeSettings {
   deload_max_items: number | null;
   deload_undo_snapshot: DeloadUndoSnapshot | null;
   last_backup_at: number | null;
+  vocab_daily_limit: number;
 }
 
 export const DEFAULT_SETTINGS: AppRuntimeSettings = {
@@ -68,15 +69,22 @@ export const DEFAULT_SETTINGS: AppRuntimeSettings = {
   deload_max_items: null,
   deload_undo_snapshot: null,
   last_backup_at: null,
+  vocab_daily_limit: 30,
 };
 
 export function resolveRepoRoot(): string {
+  const envRoot = process.env.KAOYAN_OPEN_ROOT?.trim();
+  if (envRoot) {
+    const cleaned = envRoot.replace(/[\\/]+$/, "");
+    const resolved = path.resolve(cleaned || envRoot);
+    if (fs.existsSync(resolved)) return resolved;
+  }
   let dir = process.cwd();
-  for (let i = 0; i < 4; i++) {
-    if (
-      fs.existsSync(path.join(dir, "packages")) &&
-      fs.existsSync(path.join(dir, "content-packs"))
-    ) {
+  for (let i = 0; i < 6; i++) {
+    const hasPacks = fs.existsSync(path.join(dir, "content-packs"));
+    const hasPackages = fs.existsSync(path.join(dir, "packages"));
+    const hasPortableManifest = fs.existsSync(path.join(dir, "PORTABLE_MANIFEST.json"));
+    if (hasPacks && (hasPackages || hasPortableManifest)) {
       return dir;
     }
     const parent = path.dirname(dir);
@@ -84,6 +92,34 @@ export function resolveRepoRoot(): string {
     dir = parent;
   }
   return process.cwd();
+}
+
+function packSortRank(packId: string, demoPlaceholder?: boolean): number {
+  if (demoPlaceholder) return 3;
+  if (packId === "user-notes-custom") return 2;
+  if (packId === "psych-312-reliability") return 0;
+  return 1;
+}
+
+function chapterSortNumber(chapter: string): number {
+  const m = chapter.match(/第\s*(\d+)/);
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
+export function comparePackChapterOrder(
+  a: { pack_id: string; chapter: string; id: string; demo_placeholder?: boolean },
+  b: { pack_id: string; chapter: string; id: string; demo_placeholder?: boolean },
+): number {
+  const ra = packSortRank(a.pack_id, a.demo_placeholder);
+  const rb = packSortRank(b.pack_id, b.demo_placeholder);
+  if (ra !== rb) return ra - rb;
+  if (a.pack_id !== b.pack_id) return a.pack_id.localeCompare(b.pack_id);
+  const ka = chapterSortNumber(a.chapter);
+  const kb = chapterSortNumber(b.chapter);
+  if (ka !== kb) return ka - kb;
+  const cmp = a.chapter.localeCompare(b.chapter, "zh-CN");
+  if (cmp !== 0) return cmp;
+  return a.id.localeCompare(b.id);
 }
 
 const globalForDb = globalThis as unknown as {
@@ -422,7 +458,8 @@ export function scheduleNextForMissedPoint(
         windowStartAt: win.windowStartAt,
         windowEndAt: win.windowEndAt,
         dueAt: win.dueAt,
-        sealedQuestionId: selection.sealed_question_id,
+        sealedQuestionId:
+          params.now >= win.windowStartAt ? selection.sealed_question_id : null,
         deduplicated: true,
       };
     }
@@ -439,9 +476,10 @@ export function scheduleNextForMissedPoint(
       windowStartAt: Number(existing.window_start_at),
       windowEndAt: Number(existing.window_end_at),
       dueAt: Number(existing.due_at),
-      sealedQuestionId: existing.sealed_question_id
-        ? String(existing.sealed_question_id)
-        : null,
+      sealedQuestionId:
+        params.now >= Number(existing.window_start_at) && existing.sealed_question_id
+          ? String(existing.sealed_question_id)
+          : null,
       deduplicated: true,
     };
   }
@@ -518,7 +556,8 @@ export function scheduleNextForMissedPoint(
     windowStartAt: win.windowStartAt,
     windowEndAt: win.windowEndAt,
     dueAt: win.dueAt,
-    sealedQuestionId: selection.sealed_question_id,
+    // Never expose unexpired sealed_question_id in API/service response before window opens
+    sealedQuestionId: win.windowStartAt <= params.now ? selection.sealed_question_id : null,
     deduplicated: false,
   };
 }

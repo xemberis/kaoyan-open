@@ -1,8 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
-import { useCallback, useEffect, useState } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { HelpQaModal } from "./HelpQaModal";
 import { OnboardingWizard } from "./OnboardingWizard";
@@ -50,7 +50,7 @@ const PRIMARY_NAV: PrimaryNavItem[] = [
     children: [
       { href: "/study", label: "考点速查" },
       { href: "/study?view=map", label: "逻辑地图" },
-      { href: "/study/notes", label: "上传笔记生题" },
+      { href: "/study/notes", label: "主题/笔记生题" },
     ],
   },
   {
@@ -75,6 +75,7 @@ const PRIMARY_NAV: PrimaryNavItem[] = [
 ];
 
 const TOOL_NAV = [
+  { href: "/vocab", label: "英语词卡", Icon: IconBook },
   { href: "/tools", label: "设置与工具", Icon: IconSettings },
 ];
 
@@ -110,17 +111,37 @@ function isActive(pathname: string, href: string) {
   return pathname.startsWith(href);
 }
 
-function isChildActive(pathname: string, href: string) {
-  if (href.includes("?")) return false;
-  const cleanHref = href.split("?")[0];
-  if (cleanHref === "/study") return pathname === "/study";
-  if (cleanHref === "/practice") return pathname === "/practice";
-  return pathname === cleanHref;
+function isChildActive(pathname: string, search: string, href: string) {
+  const [cleanHref, queryPart] = href.split("?");
+  if (pathname !== cleanHref) return false;
+  if (queryPart) {
+    const targetParams = new URLSearchParams(queryPart);
+    const currentParams = new URLSearchParams(search);
+    for (const [k, v] of targetParams.entries()) {
+      if (currentParams.get(k) !== v) return false;
+    }
+    return true;
+  }
+  // Base path without query: active only when no sibling query tab/view is active
+  const currentParams = new URLSearchParams(search);
+  if (cleanHref === "/study" && currentParams.get("view") === "map") return false;
+  if (cleanHref === "/review" && currentParams.get("tab") === "ai") return false;
+  return true;
+}
+
+function SearchParamSync({ onChange }: { onChange: (search: string) => void }) {
+  const searchParams = useSearchParams();
+  const str = searchParams.toString();
+  useEffect(() => {
+    onChange(str);
+  }, [str, onChange]);
+  return null;
 }
 
 export function NavShell() {
   const pathname = usePathname() || "/";
   const router = useRouter();
+  const [search, setSearch] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -216,7 +237,7 @@ export function NavShell() {
 
   const allItems: PrimaryNavItem[] = [...PRIMARY_NAV, ...TOOL_NAV];
   const activeGroup = allItems.find((item) => isActive(pathname, item.href)) ?? PRIMARY_NAV[0];
-  const activeChild = activeGroup.children?.find((ch) => isChildActive(pathname, ch.href));
+  const activeChild = activeGroup.children?.find((ch) => isChildActive(pathname, search, ch.href));
   const currentLabel = activeChild?.label ?? activeGroup.label;
 
   const packTone = health?.noActivePack ? "warn" : health?.onlyDemoPack ? "muted" : undefined;
@@ -236,6 +257,15 @@ export function NavShell() {
       keywords: n.href,
       run: () => router.push(n.href),
     })),
+    {
+      id: "go-topic-gen",
+      group: "快速开始",
+      label: "免笔记按主题/考点直接出题",
+      hint: "/study/notes?mode=topic",
+      Icon: IconBook,
+      keywords: "topic generate 免笔记 主题 考点 出题 生题 312",
+      run: () => router.push("/study/notes?mode=topic"),
+    },
     {
       id: "go-note-studio",
       group: "快速开始",
@@ -327,6 +357,9 @@ export function NavShell() {
 
   return (
     <>
+      <Suspense fallback={null}>
+        <SearchParamSync onChange={setSearch} />
+      </Suspense>
       <header className="mobile-topbar" data-testid="mobile-topbar">
         <button
           type="button"
@@ -454,7 +487,7 @@ export function NavShell() {
                         key={ch.href}
                         href={ch.href}
                         className="nav-sub-item"
-                        aria-current={isChildActive(pathname, ch.href) ? "page" : undefined}
+                        aria-current={isChildActive(pathname, search, ch.href) ? "page" : undefined}
                       >
                         {ch.label}
                       </Link>

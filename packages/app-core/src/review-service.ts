@@ -1,6 +1,11 @@
 import type Database from "better-sqlite3";
 import { randomUUID } from "node:crypto";
 import {
+  auditAiAnalysisOutput,
+  evaluateAiAnalysisReadiness,
+} from "@kaoyan-open/byok-client";
+import {
+  isQuestionVisibleToUser,
   localStudyDayFromMs,
   type ErrorTag,
 } from "@kaoyan-open/kernel-schema";
@@ -16,28 +21,12 @@ import {
 } from "@kaoyan-open/scheduler-engine";
 import {
   DEFAULT_USER_ALIAS,
+  comparePackChapterOrder,
   getEffectiveNow,
   loadEvidenceRecords,
   scheduleNextForMissedPoint,
   syncMasteryLedger,
 } from "./runtime";
-
-function chapterSortKey(chapter: string): number {
-  const m = chapter.match(/第\s*(\d+)/);
-  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
-}
-
-function compareChapterOrder(
-  a: { chapter: string; concept_id: string },
-  b: { chapter: string; concept_id: string },
-): number {
-  const ka = chapterSortKey(a.chapter);
-  const kb = chapterSortKey(b.chapter);
-  if (ka !== kb) return ka - kb;
-  const cmp = a.chapter.localeCompare(b.chapter, "zh-CN");
-  if (cmp !== 0) return cmp;
-  return a.concept_id.localeCompare(b.concept_id);
-}
 
 /**
  * STRICTLY READ-ONLY review snapshot.
@@ -87,9 +76,10 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
   // Read persisted mastery_ledger directly (pure read-only!)
   let ledgerRows = db
     .prepare(
-      `SELECT l.*, c.title AS concept_title, c.importance_level
+      `SELECT l.*, c.title AS concept_title, c.importance_level, c.pack_id, p.title AS pack_title
        FROM mastery_ledger l
        LEFT JOIN concepts c ON c.concept_id = l.concept_id
+       LEFT JOIN content_packs p ON p.pack_id = c.pack_id
        WHERE l.user_alias = ?
        ORDER BY l.m_score DESC, l.updated_at DESC`,
     )
@@ -101,10 +91,22 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
 
   // If mastery_ledger has not been materialized yet but judgments exist, compute in-memory without writing DB
   if (ledgerRows.length === 0 && judgments.length > 0) {
-    const conceptsMap = new Map<string, { title: string; importance_level: string }>();
+    const conceptsMap = new Map<
+      string,
+      { title: string; importance_level: string; pack_id: string; pack_title: string }
+    >();
     for (const c of db
-      .prepare("SELECT concept_id, title, importance_level FROM concepts")
-      .all() as Array<{ concept_id: string; title: string; importance_level: string }>) {
+      .prepare(
+        `SELECT c.concept_id, c.title, c.importance_level, c.pack_id, p.title AS pack_title
+         FROM concepts c LEFT JOIN content_packs p ON p.pack_id = c.pack_id`,
+      )
+      .all() as Array<{
+      concept_id: string;
+      title: string;
+      importance_level: string;
+      pack_id: string;
+      pack_title: string;
+    }>) {
       conceptsMap.set(c.concept_id, c);
     }
     const states = recomputeMasteryFromEvents(attempts, judgments);
@@ -116,6 +118,8 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
         updated_at: clock.now,
         concept_title: conceptsMap.get(s.concept_id)?.title ?? s.concept_id,
         importance_level: conceptsMap.get(s.concept_id)?.importance_level ?? "standard",
+        pack_id: conceptsMap.get(s.concept_id)?.pack_id ?? "",
+        pack_title: conceptsMap.get(s.concept_id)?.pack_title ?? "",
       }));
   }
 
@@ -198,13 +202,14 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
   const pendingItems = pendingLatest.map((j) => {
     const am = attemptMetaMap.get(j.attempt_id);
     const qid = am?.question_id ?? "";
-    const qm = qid ? questionMetaMap.get(qid) : undefined;
-    const rm = qid ? rubricMetaMap.get(`${qid}::${j.stable_point_id}`) : undefined;
+    const visibleToUser = qid ? isQuestionVisibleToUser(db, qid, userAlias, clock.now) : false;
+    const qm = qid && visibleToUser ? questionMetaMap.get(qid) : undefined;
+    const rm = qid && visibleToUser ? rubricMetaMap.get(`${qid}::${j.stable_point_id}`) : undefined;
     return {
       judgment_id: j.judgment_id,
       attempt_id: j.attempt_id,
       stable_point_id: j.stable_point_id,
-      question_id: qid,
+      question_id: visibleToUser ? qid : "",
       concept_id: am?.concept_id ?? "",
       submitted_at: am?.submitted_at ?? j.created_at,
       answer_text: am?.answer_text ?? "",
@@ -281,22 +286,36 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     absentCount,
   });
 
-  // 8-module mastery distribution sorted in natural textbook chapter order
+  // Module mastery distribution sorted pack-first then chapter order (never interleaving 第 1 节)
   const concepts = (
     db
       .prepare(
-        `SELECT c.concept_id, c.chapter, c.title, c.importance_level
+        `SELECT c.concept_id, c.pack_id, p.title AS pack_title, p.demo_placeholder,
+                c.chapter, c.title, c.importance_level
          FROM concepts c
          JOIN content_packs p ON p.pack_id = c.pack_id
          WHERE p.enabled = 1`,
       )
       .all() as Array<{
       concept_id: string;
+      pack_id: string;
+      pack_title: string;
+      demo_placeholder: number;
       chapter: string;
       title: string;
       importance_level: string;
     }>
-  ).sort(compareChapterOrder);
+  ).sort((a, b) =>
+    comparePackChapterOrder(
+      { pack_id: a.pack_id, chapter: a.chapter, id: a.concept_id, demo_placeholder: Boolean(a.demo_placeholder) },
+      { pack_id: b.pack_id, chapter: b.chapter, id: b.concept_id, demo_placeholder: Boolean(b.demo_placeholder) },
+    ),
+  );
+
+  const conceptPackLookup = new Map<string, { pack_id: string; pack_title: string }>();
+  for (const c of concepts) {
+    conceptPackLookup.set(c.concept_id, { pack_id: c.pack_id, pack_title: c.pack_title });
+  }
 
   const moduleDistribution = concepts.map((c) => {
     const rows = ledgerRows.filter(
@@ -313,12 +332,31 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     const recovered = rows.reduce((sum, r) => sum + Number(r.recovered_count), 0);
     return {
       concept_id: c.concept_id,
+      pack_id: c.pack_id,
+      pack_title: c.pack_title,
       chapter: c.chapter,
       title: c.title,
       importance_level: c.importance_level,
       practicedPoints: rows.length,
       avgM,
       recoveredCount: recovered,
+    };
+  });
+
+  const enabledPackRows = db
+    .prepare(
+      "SELECT pack_id, title FROM content_packs WHERE enabled = 1 ORDER BY demo_placeholder ASC, pack_id ASC",
+    )
+    .all() as Array<{ pack_id: string; title: string }>;
+
+  const packs = enabledPackRows.map((p) => {
+    const mods = moduleDistribution.filter((m) => m.pack_id === p.pack_id);
+    return {
+      pack_id: p.pack_id,
+      title: p.title,
+      totalConcepts: mods.length,
+      practicedConcepts: mods.filter((m) => m.practicedPoints > 0).length,
+      recoveredPoints: mods.reduce((sum, m) => sum + m.recoveredCount, 0),
     };
   });
 
@@ -505,6 +543,8 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     title: string;
     concept_id: string;
     concept_title: string;
+    pack_id: string;
+    pack_title: string;
     question_id: string;
     verdict: string;
     error_tag: string | null;
@@ -524,6 +564,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     seenWrongPt.add(ptId);
     const lInfo = ledgerByPt.get(ptId);
     const rInfo = rubricRemMap.get(ptId);
+    const cpInfo = conceptPackLookup.get(String(row.concept_id));
     const phase: "待复测" | "待巩固" | "已补回" =
       lInfo && lInfo.recovered_count > 0 && lInfo.m_score < 0.5
         ? "已补回"
@@ -535,6 +576,8 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
       title: rInfo?.title ?? ptId,
       concept_id: String(row.concept_id),
       concept_title: lInfo?.concept_title || String(row.concept_id),
+      pack_id: cpInfo?.pack_id ?? "",
+      pack_title: cpInfo?.pack_title ?? "",
       question_id: String(row.question_id),
       verdict: String(row.verdict),
       error_tag: row.error_tag ? String(row.error_tag) : null,
@@ -547,9 +590,57 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     });
   }
 
+  // V2.6 Section 5.3 strictly read-only AI fine analysis readiness & graceful module degradation
+  const validSubjectiveAttempts = attempts.filter((a) => a.is_effective_independent).length;
+  const distinctConceptCount = moduleDistribution.filter((m) => m.practicedPoints > 0).length;
+  const unobservedConceptCount = moduleDistribution.filter((m) => m.practicedPoints === 0).length;
+  const mockEventCount = Number(
+    (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS c FROM stage_events
+           WHERE user_alias = ? AND event_source = 'mock_exam'`,
+        )
+        .get(userAlias) as { c: number }
+    )?.c ?? 0,
+  );
+  const mockAttemptDayCount = Number(
+    (
+      db
+        .prepare(
+          `SELECT COUNT(DISTINCT local_study_day) AS c FROM practice_attempts
+           WHERE user_alias = ? AND attempt_role = 'mock_exam' AND status = 'submitted'`,
+        )
+        .get(userAlias) as { c: number }
+    )?.c ?? 0,
+  );
+  const completedMockCount = Math.max(mockEventCount, mockAttemptDayCount);
+  const scopeRouteRow = db
+    .prepare(
+      `SELECT es.route_status
+       FROM exam_scopes es
+       JOIN content_packs p ON p.pack_id = es.pack_id
+       WHERE p.enabled = 1
+       ORDER BY CASE WHEN es.route_status = 'verified_school' THEN 0 ELSE 1 END
+       LIMIT 1`,
+    )
+    .get() as { route_status?: string } | undefined;
+  const hasSchoolBaseline = scopeRouteRow?.route_status === "verified_school";
+  const hasTimingLogs = Number(sessionAgg.study_min || 0) >= 15 && validSubjectiveAttempts >= 5;
+
+  const aiReadiness = evaluateAiAnalysisReadiness({
+    validSubjectiveAttempts,
+    distinctConceptCount,
+    unobservedConceptCount,
+    completedMockCount,
+    hasTimingLogs,
+    hasSchoolBaseline,
+  });
+
   return {
     now: clock.now,
     clockOffsetHours: clock.clockOffsetHours,
+    packs,
     evidenceSchedules,
     selfReviewSchedules,
     ledger: ledgerRows,
@@ -563,7 +654,12 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     errorTagDistribution,
     conflicts,
     aiDigest: aiDigestLines.join("\n"),
+    aiReadiness,
   };
+}
+
+export function auditReviewAiText(text: string) {
+  return auditAiAnalysisOutput(text);
 }
 
 export function getPointHistory(

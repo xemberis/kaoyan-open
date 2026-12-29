@@ -9,7 +9,6 @@ import {
   Metric,
   MetricBand,
   MiniBar,
-  Ring,
   Section,
   Segmented,
   Tag,
@@ -98,6 +97,14 @@ interface TodayData {
     totalEffectivePoints: number;
     recoveredPoints: number;
   };
+  packBreakdown?: Array<{
+    pack_id: string;
+    title: string;
+    totalConcepts: number;
+    practicedConcepts: number;
+    recoveredPoints: number;
+  }>;
+  conceptPackMap?: Record<string, { pack_id: string; pack_title: string }>;
   backupHealth?: {
     lastBackupAt: number | null;
     realRecordCount: number;
@@ -261,7 +268,7 @@ export function TodayClient({
               </Tag>
             )}
           </div>
-          <h1 style={{ fontSize: 22, fontWeight: 680, letterSpacing: "-0.01em" }}>
+          <h1 className="serif-title" style={{ fontSize: 25 }}>
             {greetingFor(data.now)}，今天从最该做的一步开始
           </h1>
         </div>
@@ -335,7 +342,7 @@ export function TodayClient({
                   <div className="hero-actions">
                     <Link
                       href={data.settings.study_stage === "stage2_notes" ? "/study/notes" : taskHref(topTask)}
-                      className="btn btn-inverse btn-lg"
+                      className="btn btn-primary btn-lg"
                     >
                       <span>
                         {data.settings.study_stage === "stage2_notes"
@@ -346,9 +353,9 @@ export function TodayClient({
                       </span>
                       <IconArrowRight size={16} />
                     </Link>
-                    <Link href="/study/notes" className="hero-btn-ghost">
+                    <Link href="/study/notes?mode=topic" className="btn btn-lg">
                       <IconBook size={14} />
-                      导入笔记生题
+                      主题 / 笔记生题
                     </Link>
                     <span className="hero-pill">
                       <IconClock size={14} />
@@ -369,25 +376,30 @@ export function TodayClient({
                     </details>
                   )}
                 </div>
-                <div className="hero-aside" aria-label="今日预算">
-                  <Ring value={planned / budget}>
-                    <span className="hero-ring-value">{planned}′</span>
-                    <span className="hero-ring-sub">/ {budget}′ 预算</span>
-                  </Ring>
-                  <span className="hero-aside-caption">今日排程占用</span>
+                <div className="hero-aside" aria-label="今日预算与本章进度">
+                  <div className="hero-stat">
+                    <span className="hero-stat-label">今日排程占用</span>
+                    <span className="hero-stat-value">
+                      {planned}′ <span className="hero-stat-sub">/ {budget}′ 预算</span>
+                    </span>
+                    <MiniBar value={planned / budget} tone="primary" />
+                  </div>
+                  <div className="hero-stat">
+                    <span className="hero-stat-label">
+                      {(data.packBreakdown?.length ?? 0) > 1 ? "总闭卷进度" : "本章闭卷进度"}
+                    </span>
+                    <span className="hero-stat-value">
+                      {cp.practicedConcepts} <span className="hero-stat-sub">/ {cp.totalConcepts} 节</span>
+                    </span>
+                    <MiniBar value={progressRatio} tone="primary" label={`已闭卷 ${cp.practicedConcepts} 节`} />
+                    <span className="hero-stat-sub">
+                      {(data.packBreakdown?.length ?? 0) > 1
+                        ? `跨 ${data.packBreakdown!.length} 个专题 · 已补回 ${cp.recoveredPoints} 点`
+                        : `已补回 ${cp.recoveredPoints} 个要点`}
+                    </span>
+                  </div>
                 </div>
               </section>
-
-              {/* 本章学习进度条（无焦虑） */}
-              <div className="chapter-progress">
-                <div className="row-between">
-                  <span className="text-xs subtle">本章学习进度</span>
-                  <span className="text-xs num">
-                    已闭卷 {cp.practicedConcepts} / {cp.totalConcepts} 节 · 已补回 {cp.recoveredPoints} 个要点
-                  </span>
-                </div>
-                <MiniBar value={progressRatio} tone="primary" label={`已闭卷 ${cp.practicedConcepts} 节`} />
-              </div>
 
               {data.activeScope?.route_status === "hold" && (
                 <Callout
@@ -491,12 +503,18 @@ export function TodayClient({
                 />
               ) : (
                 <div className="list">
-                  {data.queue.tasks.map((task, idx) => (
+                  {data.queue.tasks.map((task, idx) => {
+                    const packMeta =
+                      (data.packBreakdown?.length ?? 0) > 1
+                        ? data.conceptPackMap?.[task.concept_id]
+                        : undefined;
+                    return (
                     <Link key={task.target_key} href={taskHref(task)} className="task-row">
                       <span className="task-index">{idx + 1}</span>
                       <span className="task-body">
                         <span className="task-title">{humanizeTitle(task.title, pointTitles)}</span>
                         <span className="row" style={{ gap: 6 }}>
+                          {packMeta && <Tag>{packMeta.pack_title}</Tag>}
                           {task.sources.map((src) => (
                             <Tag
                               key={src}
@@ -516,7 +534,8 @@ export function TodayClient({
                       <span className="task-min num">{task.estimated_minutes}′</span>
                       <IconChevronRight size={15} style={{ color: "var(--ink-3)" }} />
                     </Link>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
 
@@ -614,8 +633,8 @@ export function TodayClient({
                 className="loop-step"
                 data-done={step.done ? "true" : undefined}
               >
-                <span className="loop-step-num">{step.num}</span>
-                <span className="stack-xs" style={{ gap: 1, minWidth: 0 }}>
+                <span className="loop-step-dot" aria-hidden="true" />
+                <span className="stack-xs" style={{ gap: 2, minWidth: 0 }}>
                   <strong className="text-xs" style={{ color: "var(--ink)" }}>{step.label}</strong>
                   <span className="text-xs subtle num">{step.meta}</span>
                 </span>

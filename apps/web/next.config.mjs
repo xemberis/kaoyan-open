@@ -20,7 +20,10 @@ const csp = [
   "base-uri 'self'",
 ].join("; ");
 
+const isPortableStandalone = process.env.KAOYAN_OPEN_STANDALONE === "1";
+
 export default {
+  ...(isPortableStandalone ? { output: "standalone" } : {}),
   outputFileTracingRoot: repoRoot,
   serverExternalPackages: ["better-sqlite3"],
   transpilePackages: [

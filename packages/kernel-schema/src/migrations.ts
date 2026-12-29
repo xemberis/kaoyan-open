@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
 
-export const LATEST_DB_USER_VERSION = 2;
+export const LATEST_DB_USER_VERSION = 3;
 
 const V1_SCHEMA_SQL = `
   CREATE TABLE IF NOT EXISTS content_packs (
@@ -482,6 +482,73 @@ export function runVersionedMigrations(db: Database.Database): {
     rebuildNotesFts(db);
     current = 2;
     applied.push(2);
+  }
+
+  if (current < 3) {
+    const tx3 = db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS vocab_packs (
+          pack_id TEXT PRIMARY KEY,
+          pack_version TEXT NOT NULL,
+          schema_version TEXT NOT NULL,
+          title TEXT NOT NULL,
+          license TEXT NOT NULL,
+          counts_json TEXT NOT NULL,
+          rights_json TEXT NOT NULL,
+          checksum_sha256 TEXT NOT NULL,
+          enabled INTEGER NOT NULL DEFAULT 0,
+          installed_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS vocab_words (
+          word_id TEXT PRIMARY KEY,
+          pack_id TEXT NOT NULL REFERENCES vocab_packs(pack_id) ON DELETE CASCADE,
+          word TEXT NOT NULL,
+          phonetic TEXT NOT NULL DEFAULT '',
+          part_of_speech TEXT NOT NULL DEFAULT '',
+          meaning TEXT NOT NULL,
+          example TEXT NOT NULL DEFAULT '',
+          example_status TEXT NOT NULL DEFAULT 'redacted_unlicensed',
+          word_root TEXT NOT NULL DEFAULT '',
+          synonyms_json TEXT NOT NULL DEFAULT '[]',
+          frequency INTEGER NOT NULL DEFAULT 0,
+          syllabus_covered INTEGER NOT NULL DEFAULT 0,
+          tags_json TEXT NOT NULL DEFAULT '[]',
+          order_index INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS vocab_progress (
+          user_alias TEXT NOT NULL,
+          word_id TEXT NOT NULL,
+          pack_id TEXT NOT NULL,
+          stability REAL NOT NULL DEFAULT 0,
+          difficulty REAL NOT NULL DEFAULT 5.0,
+          due_at INTEGER NOT NULL,
+          reps INTEGER NOT NULL DEFAULT 0,
+          lapses INTEGER NOT NULL DEFAULT 0,
+          last_rating TEXT NOT NULL DEFAULT '',
+          last_reviewed_at INTEGER,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (user_alias, word_id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_vocab_words_pack_freq
+          ON vocab_words(pack_id, syllabus_covered DESC, frequency DESC, order_index ASC);
+        CREATE INDEX IF NOT EXISTS idx_vocab_words_word
+          ON vocab_words(pack_id, word);
+        CREATE INDEX IF NOT EXISTS idx_vocab_progress_due
+          ON vocab_progress(user_alias, pack_id, due_at);
+      `);
+
+      db.prepare(
+        `INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+         VALUES (3, 'v3_optional_vocab_tables', ?)`,
+      ).run(Date.now());
+      db.pragma("user_version = 3");
+    });
+    tx3();
+    current = 3;
+    applied.push(3);
   }
 
   return { fromVersion, toVersion: current, applied };

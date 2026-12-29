@@ -1,6 +1,6 @@
 import type Database from "better-sqlite3";
-import { createHash } from "node:crypto";
-import { rebuildNotesFts } from "./migrations";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { rebuildContentFts, rebuildNotesFts } from "./migrations";
 import { stableStringify, SUPPORTED_SCHEMA_VERSION } from "./pack-validator";
 import { ALLOWED_SETTING_KEYS, ERROR_TAG_LABELS, type ErrorTag } from "./schemas";
 import type {
@@ -27,6 +27,96 @@ function computeLegacyBundleChecksum(
     .digest("hex");
 }
 
+function sanitizeByokEndpointValueJson(valueJson: string): string {
+  try {
+    const raw = JSON.parse(valueJson);
+    if (typeof raw !== "string" || !raw.trim()) return valueJson;
+    const u = new URL(raw.trim());
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    u.hash = "";
+    return JSON.stringify(u.toString().replace(/\/+$/, ""));
+  } catch {
+    return JSON.stringify("");
+  }
+}
+
+function deriveSealedEnvelopeKey(userAlias: string, salt: string): Buffer {
+  return createHash("sha256")
+    .update(`kaoyan-open-sealed-envelope-v1:${userAlias}:${salt}`, "utf8")
+    .digest();
+}
+
+function sealCustomVariantsEnvelope(
+  userAlias: string,
+  payload: {
+    question_items: Record<string, unknown>[];
+    rubric_points: Record<string, unknown>[];
+  },
+): {
+  alg: "aes-256-gcm";
+  salt: string;
+  iv: string;
+  tag: string;
+  ciphertext: string;
+} {
+  const salt = randomBytes(16).toString("hex");
+  const iv = randomBytes(12);
+  const key = deriveSealedEnvelopeKey(userAlias, salt);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(JSON.stringify(payload), "utf8"),
+    cipher.final(),
+  ]);
+  return {
+    alg: "aes-256-gcm",
+    salt,
+    iv: iv.toString("hex"),
+    tag: cipher.getAuthTag().toString("hex"),
+    ciphertext: encrypted.toString("base64"),
+  };
+}
+
+function unsealCustomVariantsEnvelope(
+  userAlias: string,
+  envelope: {
+    alg: "aes-256-gcm";
+    salt: string;
+    iv: string;
+    tag: string;
+    ciphertext: string;
+  },
+): {
+  question_items: Record<string, unknown>[];
+  rubric_points: Record<string, unknown>[];
+} | null {
+  if (!envelope || envelope.alg !== "aes-256-gcm") return null;
+  try {
+    const key = deriveSealedEnvelopeKey(userAlias, envelope.salt);
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
+      key,
+      Buffer.from(envelope.iv, "hex"),
+    );
+    decipher.setAuthTag(Buffer.from(envelope.tag, "hex"));
+    const decrypted = Buffer.concat([
+      decipher.update(Buffer.from(envelope.ciphertext, "base64")),
+      decipher.final(),
+    ]).toString("utf8");
+    const parsed = JSON.parse(decrypted) as {
+      question_items?: Record<string, unknown>[];
+      rubric_points?: Record<string, unknown>[];
+    };
+    return {
+      question_items: Array.isArray(parsed.question_items) ? parsed.question_items : [],
+      rubric_points: Array.isArray(parsed.rubric_points) ? parsed.rubric_points : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function exportUserBundle(
   db: Database.Database,
   userAlias = "local-learner",
@@ -50,6 +140,14 @@ export function exportUserBundle(
     enabled: Boolean(p.enabled),
   }));
 
+  // Build attempt_id -> family_id lookup so locked schedules preserve non-sensitive re-binding key
+  const attemptFamilyMap = new Map<string, string>();
+  for (const ar of db
+    .prepare("SELECT attempt_id, family_id FROM practice_attempts WHERE user_alias = ?")
+    .all(userAlias) as Array<{ attempt_id: string; family_id: string }>) {
+    attemptFamilyMap.set(ar.attempt_id, ar.family_id);
+  }
+
   // Explicitly exclude any premature sealed variant stems/answers and NEVER include BYOK secrets.
   const schedules = (
     db
@@ -57,11 +155,14 @@ export function exportUserBundle(
       .all(userAlias) as Array<Record<string, unknown>>
   ).map((row) => {
     const windowStart = Number(row.window_start_at);
-    const isUnlocked = now >= windowStart || row.status === "completed";
+    const isUnlocked = now >= windowStart;
+    const sourceAttemptId = row.source_attempt_id ? String(row.source_attempt_id) : "";
+    const targetFamilyId = sourceAttemptId ? attemptFamilyMap.get(sourceAttemptId) ?? null : null;
     return {
       ...row,
       sealed_question_id: isUnlocked ? row.sealed_question_id : null,
       sealed_locked: !isUnlocked,
+      target_family_id: targetFamilyId,
     };
   });
 
@@ -69,13 +170,83 @@ export function exportUserBundle(
     .prepare("SELECT * FROM app_settings ORDER BY key ASC")
     .all() as Array<{ key: string; value_json: string; updated_at: number }>;
 
-  const safeSettings = rawSettings.filter(
-    (s) =>
-      ALLOWED_SETTING_KEYS.has(s.key) &&
-      !s.key.toLowerCase().includes("secret") &&
-      !s.key.toLowerCase().includes("api_key") &&
-      !s.key.toLowerCase().includes("token"),
+  const safeSettings = rawSettings
+    .filter(
+      (s) =>
+        ALLOWED_SETTING_KEYS.has(s.key) &&
+        !s.key.toLowerCase().includes("secret") &&
+        !s.key.toLowerCase().includes("api_key") &&
+        !s.key.toLowerCase().includes("token"),
+    )
+    .map((s) =>
+      s.key === "byok_endpoint_url"
+        ? { ...s, value_json: sanitizeByokEndpointValueJson(s.value_json) }
+        : s,
+    );
+
+  // Export user-owned custom pack ('user-notes-custom') so self-authored sets survive backup/restore
+  const customPackRow =
+    (db
+      .prepare("SELECT * FROM content_packs WHERE pack_id = 'user-notes-custom'")
+      .get() as Record<string, unknown> | undefined) ?? null;
+  const customConcepts = db
+    .prepare("SELECT * FROM concepts WHERE pack_id = 'user-notes-custom' ORDER BY concept_id ASC")
+    .all() as Record<string, unknown>[];
+  const customFamilies = db
+    .prepare("SELECT * FROM question_families WHERE pack_id = 'user-notes-custom' ORDER BY family_id ASC")
+    .all() as Record<string, unknown>[];
+  // Export ONLY visible custom questions in plaintext; seal any locked custom sealed_variant
+  // inside an AES-256-GCM envelope so backups contain zero spoiler text while preserving cross-PC restore!
+  const allCustomQuestions = db
+    .prepare("SELECT * FROM question_items WHERE pack_id = 'user-notes-custom' ORDER BY question_id ASC")
+    .all() as Record<string, unknown>[];
+  const unlockedCustomSealedIds = new Set(
+    (
+      db
+        .prepare(
+          `SELECT DISTINCT sealed_question_id
+           FROM retest_schedules
+           WHERE user_alias = ?
+             AND sealed_question_id IS NOT NULL
+             AND status IN ('scheduled', 'dispatched', 'completed')
+             AND window_start_at <= ?`,
+        )
+        .all(userAlias, now) as Array<{ sealed_question_id: string }>
+    ).map((r) => r.sealed_question_id),
   );
+  const customQuestions: Record<string, unknown>[] = [];
+  const lockedCustomQuestions: Record<string, unknown>[] = [];
+  for (const q of allCustomQuestions) {
+    const qid = String(q.question_id);
+    if (String(q.role) === "sealed_variant" && !unlockedCustomSealedIds.has(qid)) {
+      lockedCustomQuestions.push(q);
+    } else {
+      customQuestions.push(q);
+    }
+  }
+  const exportedCustomQids = new Set(customQuestions.map((q) => String(q.question_id)));
+  const lockedCustomQids = new Set(lockedCustomQuestions.map((q) => String(q.question_id)));
+  const allCustomRubrics = db
+    .prepare(
+      `SELECT rp.* FROM rubric_points rp
+       JOIN question_items q ON q.question_id = rp.question_id
+       WHERE q.pack_id = 'user-notes-custom'
+       ORDER BY rp.question_id ASC, rp.order_index ASC`,
+    )
+    .all() as Record<string, unknown>[];
+  const customRubrics = allCustomRubrics.filter((rp) =>
+    exportedCustomQids.has(String(rp.question_id)),
+  );
+  const lockedCustomRubrics = allCustomRubrics.filter((rp) =>
+    lockedCustomQids.has(String(rp.question_id)),
+  );
+  const sealedVariantsEnvelope =
+    lockedCustomQuestions.length > 0
+      ? sealCustomVariantsEnvelope(userAlias, {
+          question_items: lockedCustomQuestions,
+          rubric_points: lockedCustomRubrics,
+        })
+      : undefined;
 
   const payload: Omit<ExportBundle, "checksum_sha256"> = {
     format: "kaoyan-open-backup-v1",
@@ -118,6 +289,23 @@ export function exportUserBundle(
         .prepare("SELECT * FROM study_sessions_log WHERE user_alias = ? ORDER BY started_at ASC")
         .all(userAlias) as Record<string, unknown>[],
       app_settings: safeSettings,
+      vocab_progress: db
+        .prepare("SELECT * FROM vocab_progress WHERE user_alias = ? ORDER BY updated_at ASC")
+        .all(userAlias) as Record<string, unknown>[],
+      ...(customPackRow
+        ? {
+            custom_pack: {
+              pack: customPackRow,
+              concepts: customConcepts,
+              question_families: customFamilies,
+              question_items: customQuestions,
+              rubric_points: customRubrics,
+              ...(sealedVariantsEnvelope
+                ? { sealed_variants_envelope: sealedVariantsEnvelope }
+                : {}),
+            },
+          }
+        : {}),
     },
   };
 
@@ -291,6 +479,8 @@ export function previewRestoreBundle(
       conflicts: (bundle.data.attempt_conflicts ?? []).length,
       reminders: (bundle.data.point_reminders ?? []).length,
       settings: safeSettingsCount,
+      vocab_progress: (bundle.data.vocab_progress ?? []).length,
+      custom_questions: (bundle.data.custom_pack?.question_items ?? []).length,
     },
     notesPreview,
   };
@@ -325,6 +515,225 @@ export function applyRestoreBundle(
   );
 
   const tx = db.transaction(() => {
+    // 0. Restore user-owned custom pack ('user-notes-custom') in strict FK order before notes/attempts
+    const cp = bundle.data.custom_pack;
+    if (cp && cp.pack && String(cp.pack.pack_id) === "user-notes-custom") {
+      const p = cp.pack;
+      db.prepare(
+        `INSERT OR IGNORE INTO content_packs (
+          pack_id, pack_version, schema_version, subject_group, title,
+          optional_flag, demo_placeholder, license, source_note,
+          counts_json, rights_json, checksum_sha256, enabled, installed_at
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        "user-notes-custom",
+        p.pack_version,
+        p.schema_version,
+        p.subject_group,
+        p.title,
+        p.optional_flag,
+        p.demo_placeholder,
+        p.license,
+        p.source_note,
+        p.counts_json,
+        p.rights_json,
+        p.checksum_sha256,
+        p.enabled,
+        p.installed_at,
+      );
+
+      const insConcept = db.prepare(
+        `INSERT OR IGNORE INTO concepts (
+          concept_id, pack_id, exam_scope_id, chapter, title,
+          quick_card_json, stage_tags_json, importance_level,
+          importance_weight, disputed_or_missing, family_ids_json
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      );
+      for (const c of cp.concepts ?? []) {
+        if (String(c.pack_id) !== "user-notes-custom") continue;
+        insConcept.run(
+          c.concept_id,
+          "user-notes-custom",
+          c.exam_scope_id,
+          c.chapter,
+          c.title,
+          c.quick_card_json,
+          c.stage_tags_json,
+          c.importance_level,
+          c.importance_weight,
+          c.disputed_or_missing,
+          c.family_ids_json,
+        );
+      }
+
+      const validCustomConceptIds = new Set(
+        (
+          db
+            .prepare("SELECT concept_id FROM concepts WHERE pack_id = 'user-notes-custom'")
+            .all() as Array<{ concept_id: string }>
+        ).map((r) => r.concept_id),
+      );
+
+      const insFamily = db.prepare(
+        `INSERT OR IGNORE INTO question_families (
+          family_id, pack_id, concept_id, title, compatible_types_json
+        ) VALUES (?,?,?,?,?)`,
+      );
+      for (const f of cp.question_families ?? []) {
+        if (String(f.pack_id) !== "user-notes-custom") continue;
+        if (!validCustomConceptIds.has(String(f.concept_id))) continue;
+        insFamily.run(
+          f.family_id,
+          "user-notes-custom",
+          f.concept_id,
+          f.title,
+          f.compatible_types_json,
+        );
+      }
+
+      const validCustomFamilyIds = new Set(
+        (
+          db
+            .prepare("SELECT family_id FROM question_families WHERE pack_id = 'user-notes-custom'")
+            .all() as Array<{ family_id: string }>
+        ).map((r) => r.family_id),
+      );
+
+      const insQ = db.prepare(
+        `INSERT OR IGNORE INTO question_items (
+          question_id, pack_id, family_id, concept_id, question_version,
+          question_type, role, stem, options_json, correct_option,
+          reference_answer, outline_hints_json, rights_json,
+          provenance_type, provenance_version, rubric_version, status, errata_version
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      );
+      for (const q of cp.question_items ?? []) {
+        if (String(q.pack_id) !== "user-notes-custom") continue;
+        if (!validCustomConceptIds.has(String(q.concept_id))) continue;
+        if (!validCustomFamilyIds.has(String(q.family_id))) continue;
+        insQ.run(
+          q.question_id,
+          "user-notes-custom",
+          q.family_id,
+          q.concept_id,
+          q.question_version,
+          q.question_type,
+          q.role,
+          q.stem,
+          q.options_json ?? null,
+          q.correct_option ?? null,
+          q.reference_answer,
+          q.outline_hints_json,
+          q.rights_json,
+          q.provenance_type,
+          q.provenance_version,
+          q.rubric_version,
+          q.status,
+          q.errata_version ?? null,
+        );
+      }
+
+      // Also restore any sealed custom retest variants from the AES-256-GCM envelope
+      let unsealedRubrics: Record<string, unknown>[] = [];
+      if (cp.sealed_variants_envelope) {
+        const unsealed =
+          unsealCustomVariantsEnvelope(bundle.user_alias || userAlias, cp.sealed_variants_envelope) ??
+          unsealCustomVariantsEnvelope(userAlias, cp.sealed_variants_envelope);
+        if (unsealed) {
+          for (const sq of unsealed.question_items) {
+            if (String(sq.pack_id) !== "user-notes-custom") continue;
+            if (String(sq.role) !== "sealed_variant") continue;
+            if (!validCustomConceptIds.has(String(sq.concept_id))) continue;
+            if (!validCustomFamilyIds.has(String(sq.family_id))) continue;
+            insQ.run(
+              sq.question_id,
+              "user-notes-custom",
+              sq.family_id,
+              sq.concept_id,
+              sq.question_version,
+              sq.question_type,
+              "sealed_variant",
+              sq.stem,
+              sq.options_json ?? null,
+              sq.correct_option ?? null,
+              sq.reference_answer,
+              sq.outline_hints_json,
+              sq.rights_json,
+              sq.provenance_type,
+              sq.provenance_version,
+              sq.rubric_version,
+              sq.status,
+              sq.errata_version ?? null,
+            );
+          }
+          unsealedRubrics = unsealed.rubric_points;
+        }
+      }
+
+      // Query SQLite AFTER insQ so colliding formal question_ids (e.g. Q-REL-03) are NEVER trusted
+      const validCustomQuestionIds = new Set(
+        (
+          db
+            .prepare("SELECT question_id FROM question_items WHERE pack_id = 'user-notes-custom'")
+            .all() as Array<{ question_id: string }>
+        ).map((r) => r.question_id),
+      );
+
+      const insRp = db.prepare(
+        `INSERT OR IGNORE INTO rubric_points (
+          id, question_id, stable_point_id, rubric_version, title,
+          rule_text, weight, required, accept_examples_json,
+          reject_examples_json, evidence_locator, remediation_text, order_index
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      );
+      for (const r of [...(cp.rubric_points ?? []), ...unsealedRubrics]) {
+        if (!validCustomQuestionIds.has(String(r.question_id))) continue;
+        insRp.run(
+          r.id,
+          r.question_id,
+          r.stable_point_id,
+          r.rubric_version,
+          r.title,
+          r.rule_text,
+          r.weight ?? null,
+          r.required,
+          r.accept_examples_json,
+          r.reject_examples_json,
+          r.evidence_locator,
+          r.remediation_text,
+          r.order_index,
+        );
+      }
+
+      // Refresh counts_json for user-notes-custom from actual SQLite rows
+      const cCnt = (
+        db.prepare("SELECT COUNT(*) AS n FROM concepts WHERE pack_id = 'user-notes-custom'").get() as { n: number }
+      ).n;
+      const fCnt = (
+        db.prepare("SELECT COUNT(*) AS n FROM question_families WHERE pack_id = 'user-notes-custom'").get() as { n: number }
+      ).n;
+      const qCnt = (
+        db.prepare("SELECT COUNT(*) AS n FROM question_items WHERE pack_id = 'user-notes-custom'").get() as { n: number }
+      ).n;
+      const rCnt = (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS n FROM rubric_points rp
+             JOIN question_items q ON q.question_id = rp.question_id
+             WHERE q.pack_id = 'user-notes-custom'`,
+          )
+          .get() as { n: number }
+      ).n;
+      db.prepare("UPDATE content_packs SET counts_json = ? WHERE pack_id = 'user-notes-custom'").run(
+        JSON.stringify({
+          concepts: cCnt,
+          question_families: fCnt,
+          question_items: qCnt,
+          rubric_points: rCnt,
+        }),
+      );
+    }
+
     const insertTomb = db.prepare(
       `INSERT OR IGNORE INTO deletion_tombstones (
         tombstone_id, entity_type, entity_id, deleted_at, reason, user_alias
@@ -526,6 +935,60 @@ export function applyRestoreBundle(
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
     for (const s of bundle.data.retest_schedules ?? []) {
+      let sealedQid: unknown = s.sealed_question_id ?? null;
+      let schedStatus = String(s.status ?? "scheduled");
+      const sourcesStr = String(s.sources_json ?? "[]");
+      const isPendingEvidence =
+        (schedStatus === "scheduled" || schedStatus === "dispatched") &&
+        sourcesStr.includes("evidence_retest");
+
+      // Re-bind an eligible unseen sealed_variant when restoring a locked unexpired schedule
+      if (!sealedQid && isPendingEvidence) {
+        let familyId: string | null = s.target_family_id ? String(s.target_family_id) : null;
+        if (!familyId && s.source_attempt_id) {
+          const attRow = db
+            .prepare("SELECT family_id FROM practice_attempts WHERE attempt_id = ? LIMIT 1")
+            .get(String(s.source_attempt_id)) as { family_id?: string } | undefined;
+          familyId = attRow?.family_id ?? null;
+        }
+        if (!familyId && s.concept_id) {
+          const famRow = db
+            .prepare("SELECT family_id FROM question_families WHERE concept_id = ? ORDER BY family_id ASC LIMIT 1")
+            .get(String(s.concept_id)) as { family_id?: string } | undefined;
+          familyId = famRow?.family_id ?? null;
+        }
+        if (familyId) {
+          const usedIds = new Set(
+            (
+              db
+                .prepare(
+                  `SELECT question_id FROM practice_attempts WHERE user_alias = ?
+                   UNION
+                   SELECT sealed_question_id AS question_id FROM retest_schedules
+                   WHERE user_alias = ? AND sealed_question_id IS NOT NULL`,
+                )
+                .all(String(s.user_alias), String(s.user_alias)) as Array<{ question_id: string }>
+            ).map((r) => r.question_id),
+          );
+          const candidate = (
+            db
+              .prepare(
+                `SELECT q.question_id
+                 FROM question_items q
+                 JOIN content_packs p ON p.pack_id = q.pack_id
+                 WHERE p.enabled = 1 AND q.family_id = ? AND q.role = 'sealed_variant' AND q.status = 'active'
+                 ORDER BY q.question_id ASC`,
+              )
+              .all(familyId) as Array<{ question_id: string }>
+          ).find((c) => !usedIds.has(c.question_id));
+          if (candidate) {
+            sealedQid = candidate.question_id;
+          } else {
+            schedStatus = "missed_dispatch";
+          }
+        }
+      }
+
       insertSched.run(
         s.schedule_id,
         s.user_alias,
@@ -533,12 +996,12 @@ export function applyRestoreBundle(
         s.concept_id,
         s.stable_point_id,
         s.source_attempt_id ?? null,
-        s.sealed_question_id ?? null,
+        sealedQid,
         s.window_start_at,
         s.window_end_at,
         s.due_at,
-        s.sources_json,
-        s.status,
+        sourcesStr,
+        schedStatus,
         s.exposure_log_json ?? "[]",
         s.completed_attempt_id ?? null,
         s.created_at,
@@ -565,6 +1028,36 @@ export function applyRestoreBundle(
       );
     }
 
+    // Restore optional English vocab progress (newer updated_at wins; backwards-compatible with v1/v2 backups)
+    const getVocabProg = db.prepare(
+      "SELECT updated_at FROM vocab_progress WHERE user_alias = ? AND word_id = ?",
+    );
+    const insertVocabProg = db.prepare(
+      `INSERT OR REPLACE INTO vocab_progress (
+        user_alias, word_id, pack_id, stability, difficulty,
+        due_at, reps, lapses, last_rating, last_reviewed_at, updated_at
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    );
+    for (const vp of bundle.data.vocab_progress ?? []) {
+      const local = getVocabProg.get(vp.user_alias, vp.word_id) as
+        | { updated_at: number }
+        | undefined;
+      if (local && local.updated_at > Number(vp.updated_at || 0)) continue;
+      insertVocabProg.run(
+        vp.user_alias,
+        vp.word_id,
+        vp.pack_id,
+        Number(vp.stability || 0),
+        Number(vp.difficulty || 5),
+        Number(vp.due_at || Date.now()),
+        Number(vp.reps || 0),
+        Number(vp.lapses || 0),
+        String(vp.last_rating || ""),
+        vp.last_reviewed_at ?? null,
+        Number(vp.updated_at || Date.now()),
+      );
+    }
+
     // Restore whitelisted app_settings (never secrets)
     const insertSetting = db.prepare(
       `INSERT OR IGNORE INTO app_settings (key, value_json, updated_at)
@@ -586,6 +1079,7 @@ export function applyRestoreBundle(
 
   tx();
   rebuildNotesFts(db);
+  rebuildContentFts(db);
   return { ...preview, applied: true };
 }
 

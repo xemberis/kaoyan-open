@@ -26,6 +26,11 @@ const VERSION_SPECS: VersionSpec[] = [
   { version: 8, size: 49, dataCodewords: 154, ecPerBlock: 22, blocks: [{ count: 2, dataCount: 38 }, { count: 2, dataCount: 39 }], alignments: [6, 24, 42] },
   { version: 9, size: 53, dataCodewords: 182, ecPerBlock: 22, blocks: [{ count: 3, dataCount: 36 }, { count: 2, dataCount: 37 }], alignments: [6, 26, 46] },
   { version: 10, size: 57, dataCodewords: 216, ecPerBlock: 26, blocks: [{ count: 4, dataCount: 43 }, { count: 1, dataCount: 44 }], alignments: [6, 28, 50] },
+  { version: 11, size: 61, dataCodewords: 254, ecPerBlock: 30, blocks: [{ count: 1, dataCount: 50 }, { count: 4, dataCount: 51 }], alignments: [6, 30, 54] },
+  { version: 12, size: 65, dataCodewords: 290, ecPerBlock: 22, blocks: [{ count: 6, dataCount: 36 }, { count: 2, dataCount: 37 }], alignments: [6, 32, 58] },
+  { version: 13, size: 69, dataCodewords: 334, ecPerBlock: 22, blocks: [{ count: 8, dataCount: 37 }, { count: 1, dataCount: 38 }], alignments: [6, 34, 62] },
+  { version: 14, size: 73, dataCodewords: 365, ecPerBlock: 24, blocks: [{ count: 4, dataCount: 40 }, { count: 5, dataCount: 41 }], alignments: [6, 26, 46, 66] },
+  { version: 15, size: 77, dataCodewords: 415, ecPerBlock: 24, blocks: [{ count: 5, dataCount: 41 }, { count: 5, dataCount: 42 }], alignments: [6, 26, 48, 70] },
 ];
 
 const GF_EXP = new Uint8Array(512);

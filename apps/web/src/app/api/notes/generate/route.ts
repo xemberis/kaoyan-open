@@ -18,6 +18,9 @@ export async function POST(request: Request) {
   if (!guarded.ok) return guarded.response;
   try {
     const res = await handleNoteGeneration(getDb(), guarded.data);
+    if (res && "blockedByGuard" in res && res.blockedByGuard) {
+      return NextResponse.json(res, { status: 400 });
+    }
     return NextResponse.json(res);
   } catch (err) {
     return NextResponse.json(
