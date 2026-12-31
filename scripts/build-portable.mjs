@@ -735,10 +735,14 @@ if (wantZip && process.platform === "win32") {
     "powershell.exe",
     [
       "-NoProfile",
+      "-NonInteractive",
       "-Command",
-      `Compress-Archive -Path '${outDir.replace(/'/g, "''")}' -DestinationPath '${stagedZip.replace(/'/g, "''")}' -Force`,
+      "$ErrorActionPreference = 'Stop'; [void][System.Reflection.Assembly]::LoadWithPartialName('System.IO.Compression.FileSystem'); [System.IO.Compression.ZipFile]::CreateFromDirectory($env:KAOYAN_PORTABLE_ZIP_SOURCE, $env:KAOYAN_PORTABLE_ZIP_TARGET, [System.IO.Compression.CompressionLevel]::Optimal, $true)",
     ],
-    { stdio: "inherit" },
+    {
+      stdio: "inherit",
+      env: { ...process.env, KAOYAN_PORTABLE_ZIP_SOURCE: outDir, KAOYAN_PORTABLE_ZIP_TARGET: stagedZip },
+    },
   );
   if (zipRes.status !== 0) {
     console.error("[portable] 生成 .zip 失败");
