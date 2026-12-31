@@ -92,7 +92,7 @@ interface VocabSnapshotData {
   optionalPacks: OptionalVocabPackSummary[];
   activePack: OptionalVocabPackSummary | null;
   rightsAudit: VocabRightsAudit | null;
-  queue: VocabWord[];
+  queue: Array<VocabWord & { pack_version: string; pack_checksum: string }>;
   browseItems: VocabWord[];
   browseTotal: number;
 }
@@ -191,7 +191,13 @@ export function VocabClient({ initialData }: { initialData: VocabSnapshotData })
         const res = await fetch("/api/vocab/review", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ word_id: currentCard.word_id, rating }),
+          body: JSON.stringify({
+            word_id: currentCard.word_id,
+            rating,
+            pack_id: currentCard.pack_id,
+            pack_version: currentCard.pack_version,
+            pack_checksum: currentCard.pack_checksum,
+          }),
         });
         const out = await res.json().catch(() => ({}));
         if (res.ok && out.snapshot) {
@@ -199,12 +205,16 @@ export function VocabClient({ initialData }: { initialData: VocabSnapshotData })
           setRevealed(false);
         } else {
           toast.show(out.error || "记录失败，请稍后重试");
+          if (res.status === 409 && out.code === "VOCAB_CARD_STALE") {
+            setRevealed(false);
+            await reload().catch(() => undefined);
+          }
         }
       } finally {
         setBusy(false);
       }
     },
-    [currentCard, busy, toast],
+    [currentCard, busy, toast, reload],
   );
 
   // Keyboard shortcuts: Space to reveal, 1/2/3/4 to rate

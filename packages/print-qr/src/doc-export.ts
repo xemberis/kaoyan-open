@@ -29,6 +29,8 @@ export interface ExportBookletInput {
   items: ExportBookletItem[];
 }
 
+const MANUAL_CHECK_HINT = "本卷题目超出统一核对码容量。请在「扫码核对」打开「无码选题核对」，按卷面题号逐题核对。";
+
 function escapeXml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -227,14 +229,19 @@ function qrDrawingXml(relId: string, sizeEmu = 1_150_000): string {
 
 /**
  * Generates a 100% valid, offline OOXML .docx buffer (Word / WPS compatible).
- * Question mode NEVER includes reference answers and embeds ONE unified Batch QR PNG in the header.
+ * Question mode omits reference answers and embeds one unified QR when it fits.
  */
 export function buildBookletDocxBuffer(input: ExportBookletInput): Buffer {
-  const hasQr = input.mode === "questions" && Boolean(input.batchQrPayload);
+  const qrPayload = input.mode === "questions" ? input.batchQrPayload : null;
   let qrPngBuf: Buffer | null = null;
-  if (hasQr && input.batchQrPayload) {
-    const rgba = renderQrRgba(input.batchQrPayload, { scale: 5, marginModules: 4 });
-    qrPngBuf = encodeRgbaToPng(rgba.data, rgba.width, rgba.height);
+  if (qrPayload) {
+    let rgba: ReturnType<typeof renderQrRgba> | null = null;
+    try {
+      rgba = renderQrRgba(qrPayload, { scale: 5, marginModules: 4 });
+    } catch {
+      // The full paper booklet is still usable when the unified code cannot fit.
+    }
+    if (rgba) qrPngBuf = encodeRgbaToPng(rgba.data, rgba.width, rgba.height);
   }
 
   const bodyParts: string[] = [];
@@ -254,6 +261,8 @@ export function buildBookletDocxBuffer(input: ExportBookletInput): Buffer {
       }),
     );
     bodyParts.push(qrDrawingXml("rIdQr"));
+  } else if (qrPayload) {
+    bodyParts.push(wp(MANUAL_CHECK_HINT, { sizeHalfPt: 19, color: "5B6270", spaceAfter: 60 }));
   }
 
   const blankLines = input.lineSpace === "compact" ? 4 : input.lineSpace === "wide" ? 9 : 6;
@@ -401,7 +410,9 @@ export function buildBookletPrintHtml(input: ExportBookletInput): string {
   const qrBlock =
     input.mode === "questions" && input.batchQrSvg
       ? `<div class="qr-box">${input.batchQrSvg}<div class="qr-cap">本卷统一核对码<br/>扫一次核对全部 ${input.items.length} 题</div></div>`
-      : "";
+      : input.mode === "questions" && input.batchQrPayload
+        ? `<div class="subtitle">${escapeHtml(MANUAL_CHECK_HINT)}</div>`
+        : "";
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">

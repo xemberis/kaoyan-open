@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { ConflictError, PracticeAttemptInputSchema } from "@kaoyan-open/kernel-schema";
+import { ConflictError, PracticeAttemptInputSchema, PracticeContentChangedError } from "@kaoyan-open/kernel-schema";
 import { getDb, submitPracticeAttempt } from "@kaoyan-open/app-core";
 import { guardWriteRequest } from "@/server/http";
 
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     }
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : "提交作答失败" },
-      { status: 400 },
+      { status: err instanceof PracticeContentChangedError ? 409 : 400 },
     );
   }
 }

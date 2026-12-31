@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { getStoredPackCounts } from "./db";
 import { rebuildContentFts, rebuildNotesFts } from "./migrations";
 import { stableStringify, SUPPORTED_SCHEMA_VERSION } from "./pack-validator";
 import { ALLOWED_SETTING_KEYS, ERROR_TAG_LABELS, type ErrorTag } from "./schemas";
@@ -315,11 +316,219 @@ export function exportUserBundle(
   };
 }
 
+interface RestoreNoteSelection {
+  excludeNoteIds?: string[];
+  overwriteNewerNoteIds?: string[];
+}
+
+function selectRestorableNotes(
+  notes: RestorePreviewResult["notesPreview"],
+  options: RestoreNoteSelection,
+) {
+  const excluded = new Set(options.excludeNoteIds ?? []);
+  const forced = new Set(options.overwriteNewerNoteIds ?? []);
+  return notes.filter((note) => !note.blockedByTombstone && !note.alreadyPresent && !excluded.has(note.note_id) &&
+    (!note.newerLocalExists || forced.has(note.note_id)));
+}
+
+function selectRestorableReminders(db: Database.Database, bundle: ExportBundle) {
+  const findLocal = db.prepare(
+    "SELECT * FROM point_reminders WHERE user_alias = ? AND stable_point_id = ?",
+  );
+  return (bundle.data.point_reminders ?? []).filter((reminder) => {
+    const local = findLocal.get(reminder.user_alias, reminder.stable_point_id) as
+      | PointReminderRecord
+      | undefined;
+    if (!local) return true;
+    if (local.updated_at !== reminder.updated_at) return local.updated_at < reminder.updated_at;
+    return local.reminder_id !== reminder.reminder_id || local.content !== reminder.content ||
+      local.concept_id !== (reminder.concept_id ?? null);
+  });
+}
+
+function countNewCustomQuestions(db: Database.Database, customPack: ExportBundle["data"]["custom_pack"]) {
+  const packId = "user-notes-custom";
+  if (customPack?.pack?.pack_id !== packId) return 0;
+
+  const conceptOwner = db.prepare("SELECT pack_id FROM concepts WHERE concept_id = ?").pluck();
+  const familyOwner = db.prepare("SELECT pack_id FROM question_families WHERE family_id = ?").pluck();
+  const questionOwner = db.prepare("SELECT pack_id FROM question_items WHERE question_id = ?").pluck();
+
+  const proposedConcepts = new Set((customPack.concepts ?? [])
+    .filter((concept) => concept.pack_id === packId && conceptOwner.get(String(concept.concept_id)) === undefined)
+    .map((concept) => String(concept.concept_id)));
+  const conceptIsAvailable = (id: string) => proposedConcepts.has(id) || conceptOwner.get(id) === packId;
+  const proposedFamilies = new Set((customPack.question_families ?? [])
+    .filter((family) => family.pack_id === packId && conceptIsAvailable(String(family.concept_id)) &&
+      familyOwner.get(String(family.family_id)) === undefined)
+    .map((family) => String(family.family_id)));
+
+  const newQuestionIds = new Set<string>();
+  for (const question of customPack.question_items ?? []) {
+    const id = String(question.question_id);
+    const familyId = String(question.family_id);
+    if (question.pack_id === packId && questionOwner.get(id) === undefined &&
+      conceptIsAvailable(String(question.concept_id)) &&
+      (proposedFamilies.has(familyId) || familyOwner.get(familyId) === packId)) {
+      newQuestionIds.add(id);
+    }
+  }
+  return newQuestionIds.size;
+}
+
+function hasVocabProgressConflict(db: Database.Database, progress: NonNullable<ExportBundle["data"]["vocab_progress"]>) {
+  if (progress.length === 0) return false;
+  const claims = new Map<string, string | null>();
+  const stored = db.prepare("SELECT DISTINCT word_id, pack_id FROM vocab_progress").all() as
+    Array<{ word_id: string; pack_id: string }>;
+  for (const { word_id, pack_id } of stored) {
+    const prior = claims.get(word_id);
+    claims.set(word_id, prior === undefined || prior === pack_id ? pack_id : null);
+  }
+  const findInstalledOwner = db.prepare("SELECT pack_id FROM vocab_words WHERE word_id = ?").pluck();
+  for (const { word_id, pack_id } of progress) {
+    const wordId = String(word_id);
+    const packId = String(pack_id);
+    const installed = findInstalledOwner.get(wordId);
+    const saved = claims.get(wordId);
+    if ((installed !== undefined && installed !== packId) || (saved !== undefined && saved !== packId)) {
+      return true;
+    }
+    claims.set(wordId, packId);
+  }
+  return false;
+}
+
+type BackupRow = Record<string, unknown>;
+
+interface RetestCompletion {
+  scheduleId: string;
+  completedAt: number;
+  attempt: BackupRow;
+}
+
+interface RetestRestorePlan {
+  count: number;
+  completions: RetestCompletion[];
+  newCompletionAttempts: Map<unknown, BackupRow>;
+  skippedNewSchedules: Set<unknown>;
+}
+
+const RETEST_APPOINTMENT_FIELDS = [
+  "user_alias", "exam_scope_id", "concept_id", "stable_point_id", "source_attempt_id",
+  "sealed_question_id", "window_start_at", "window_end_at", "due_at", "sources_json",
+  "exposure_log_json", "created_at",
+];
+
+function sameStoredAttempt(stored: BackupRow | undefined, backup: BackupRow): boolean {
+  return stored !== undefined && Object.entries(stored).every(([key, value]) => backup[key] === value);
+}
+
+function planRetestRestore(
+  db: Database.Database, bundle: ExportBundle, userAlias: string,
+): RetestRestorePlan {
+  const attempts = bundle.data.practice_attempts ?? [];
+  const byId = new Map(attempts.map((attempt) => [attempt.attempt_id, attempt]));
+  const bySubmission = new Map(attempts.map((attempt) => [attempt.submission_id, attempt]));
+  const schedules = bundle.data.retest_schedules ?? [];
+  const completionClaims = new Map<string, number>();
+  for (const { completed_attempt_id } of schedules) {
+    if (typeof completed_attempt_id === "string") {
+      completionClaims.set(completed_attempt_id, (completionClaims.get(completed_attempt_id) ?? 0) + 1);
+    }
+  }
+  const findSchedule = db.prepare("SELECT * FROM retest_schedules WHERE schedule_id = ?");
+  const findAttempt = db.prepare("SELECT * FROM practice_attempts WHERE attempt_id = ?");
+  const findSubmission = db.prepare("SELECT * FROM practice_attempts WHERE submission_id = ?");
+  const findClaimedCompletion = db.prepare("SELECT 1 FROM retest_schedules WHERE completed_attempt_id = ?");
+  const completions: RetestCompletion[] = [];
+  const newCompletionAttempts = new Map<unknown, BackupRow>();
+  const skippedNewSchedules = new Set<unknown>();
+  const canRestoreAttempt = (attempt: BackupRow) => {
+    const existingById = findAttempt.get(attempt.attempt_id) as BackupRow | undefined;
+    const existingBySubmission = findSubmission.get(attempt.submission_id) as BackupRow | undefined;
+    return bySubmission.get(attempt.submission_id) === attempt &&
+      (!existingById || sameStoredAttempt(existingById, attempt)) &&
+      (!existingBySubmission || sameStoredAttempt(existingBySubmission, attempt));
+  };
+  let count = 0;
+
+  for (const incoming of schedules) {
+    const local = findSchedule.get(incoming.schedule_id) as BackupRow | undefined;
+    if (!local) {
+      const completionId = incoming.completed_attempt_id;
+      if (incoming.status === "completed" && completionId != null) {
+        const backupAttempt = byId.get(completionId);
+        const knownAttempt = typeof completionId === "string"
+          ? findAttempt.get(completionId) as BackupRow | undefined : undefined;
+        const attempt = backupAttempt ?? knownAttempt;
+        if (
+          !attempt || typeof attempt.submission_id !== "string" ||
+          attempt.user_alias !== incoming.user_alias || (backupAttempt && !canRestoreAttempt(backupAttempt))
+        ) {
+          skippedNewSchedules.add(incoming.schedule_id);
+          continue;
+        }
+        newCompletionAttempts.set(incoming.schedule_id, attempt);
+      }
+      count += 1;
+      continue;
+    }
+    // 没有可用的改期基线。只接收完全匹配且创建后未更新的本机预约。
+    if (
+      incoming.status !== "completed" || incoming.user_alias !== userAlias ||
+      typeof incoming.schedule_id !== "string" || typeof incoming.updated_at !== "number" ||
+      (local.status !== "scheduled" && local.status !== "dispatched") ||
+      local.completed_attempt_id !== null || local.updated_at !== local.created_at ||
+      typeof local.updated_at !== "number" || incoming.updated_at <= local.updated_at ||
+      !RETEST_APPOINTMENT_FIELDS.every((key) => local[key] === incoming[key])
+    ) continue;
+
+    const original = byId.get(incoming.source_attempt_id);
+    const attempt = byId.get(incoming.completed_attempt_id);
+    if (
+      !original || !attempt || typeof original.attempt_id !== "string" ||
+      typeof attempt.attempt_id !== "string" || typeof attempt.submission_id !== "string" ||
+      original.attempt_id === attempt.attempt_id ||
+      completionClaims.get(attempt.attempt_id) !== 1 || findClaimedCompletion.get(attempt.attempt_id)
+    ) continue;
+    if (
+      original.user_alias !== userAlias || attempt.user_alias !== userAlias ||
+      original.exam_scope_id !== incoming.exam_scope_id || attempt.exam_scope_id !== incoming.exam_scope_id ||
+      original.concept_id !== incoming.concept_id || attempt.concept_id !== incoming.concept_id ||
+      original.pack_id !== attempt.pack_id || attempt.status !== "submitted" || attempt.attempt_role !== "retest" ||
+      attempt.submitted_at !== incoming.updated_at || attempt.submitted_at < Number(local.window_start_at) ||
+      attempt.submitted_at >= Number(local.window_end_at) ||
+      (local.sealed_question_id !== null && attempt.question_id !== local.sealed_question_id)
+    ) continue;
+
+    if (
+      !sameStoredAttempt(findAttempt.get(original.attempt_id) as BackupRow | undefined, original) ||
+      !canRestoreAttempt(attempt)
+    ) continue;
+
+    completions.push({ scheduleId: incoming.schedule_id, completedAt: incoming.updated_at, attempt });
+    count += 1;
+  }
+  return { count, completions, newCompletionAttempts, skippedNewSchedules };
+}
+
 export function previewRestoreBundle(
   db: Database.Database,
   bundle: ExportBundle,
   userAlias = "local-learner",
+  options: RestoreNoteSelection = {},
 ): RestorePreviewResult {
+  const { retestPlan, ...preview } = buildRestorePlan(db, bundle, userAlias, options);
+  return preview;
+}
+
+function buildRestorePlan(
+  db: Database.Database,
+  bundle: ExportBundle,
+  userAlias: string,
+  options: RestoreNoteSelection,
+): RestorePreviewResult & { retestPlan: RetestRestorePlan | null } {
   const errors: string[] = [];
   let legacyChecksumCompat = false;
   if (!bundle || bundle.format !== "kaoyan-open-backup-v1") {
@@ -342,8 +551,12 @@ export function previewRestoreBundle(
       }
     }
   }
+  if (errors.length === 0 && hasVocabProgressConflict(db, bundle.data.vocab_progress ?? [])) {
+    errors.push("备份中的英语词条编号已归属其他词包，已停止恢复以保留现有进度。");
+  }
   if (errors.length > 0) {
     return {
+      retestPlan: null,
       valid: false,
       errors,
       legacyChecksumCompat: false,
@@ -362,6 +575,7 @@ export function previewRestoreBundle(
         conflicts: 0,
         reminders: 0,
         settings: 0,
+        vocab_progress: 0,
       },
       notesPreview: [],
     };
@@ -404,6 +618,11 @@ export function previewRestoreBundle(
   }> = [];
 
   let newerLocalProtectedCount = 0;
+  const findIdenticalNote = db.prepare(
+    `SELECT 1 FROM user_notes
+     WHERE user_alias = ? AND note_id = ? AND exam_scope_id = ? AND concept_id IS ?
+       AND title = ? AND content = ? AND note_version = ? AND created_at = ? AND updated_at = ?`,
+  );
 
   const notesPreview = (bundle.data.user_notes ?? []).map((n) => {
     const tomb = mergedTombstoneMap.get(`user_note::${n.note_id}`);
@@ -423,12 +642,17 @@ export function previewRestoreBundle(
           (localNote.updated_at > n.updated_at || localNote.note_version > n.note_version),
       );
     if (newerLocalExists) newerLocalProtectedCount += 1;
+    const alreadyPresent = !blocked && localNote !== undefined && localNote.updated_at === n.updated_at &&
+      localNote.note_version === n.note_version &&
+      Boolean(findIdenticalNote.get(n.user_alias, n.note_id, n.exam_scope_id, n.concept_id ?? null,
+        n.title, n.content, n.note_version, n.created_at, n.updated_at));
 
     return {
       note_id: n.note_id,
       title: n.title,
       updated_at: n.updated_at,
       blockedByTombstone: blocked,
+      alreadyPresent,
       newerLocalExists,
       localUpdatedAt: localNote?.updated_at ?? null,
     };
@@ -459,8 +683,15 @@ export function previewRestoreBundle(
   const safeSettingsCount = (bundle.data.app_settings ?? []).filter((s) =>
     ALLOWED_SETTING_KEYS.has(String(s.key ?? "")),
   ).length;
+  const findExistingAttempt = db.prepare(
+    "SELECT 1 FROM practice_attempts WHERE attempt_id = ? OR submission_id = ?",
+  );
+  const findExistingJudgment = db.prepare("SELECT 1 FROM point_judgments WHERE judgment_id = ?");
+  const retestPlan = planRetestRestore(db, bundle, userAlias);
+  const findExistingEvent = db.prepare("SELECT 1 FROM stage_events WHERE event_id = ?");
 
   return {
+    retestPlan,
     valid: true,
     errors: [],
     legacyChecksumCompat,
@@ -470,17 +701,23 @@ export function previewRestoreBundle(
     filteredByTombstone,
     newerLocalProtectedCount,
     restorableCounts: {
-      notes: notesPreview.filter((n) => !n.blockedByTombstone && !n.newerLocalExists).length,
-      attempts: (bundle.data.practice_attempts ?? []).length,
-      judgments: (bundle.data.point_judgments ?? []).length,
-      schedules: (bundle.data.retest_schedules ?? []).length,
-      events: (bundle.data.stage_events ?? []).length,
+      notes: selectRestorableNotes(notesPreview, options).length,
+      attempts: (bundle.data.practice_attempts ?? []).filter(
+        (a) => !findExistingAttempt.get(a.attempt_id, a.submission_id),
+      ).length,
+      judgments: (bundle.data.point_judgments ?? []).filter(
+        (j) => !findExistingJudgment.get(j.judgment_id),
+      ).length,
+      schedules: retestPlan.count,
+      events: (bundle.data.stage_events ?? []).filter(
+        (event) => !findExistingEvent.get(event.event_id),
+      ).length,
       ledger: (bundle.data.mastery_ledger ?? []).length,
       conflicts: (bundle.data.attempt_conflicts ?? []).length,
-      reminders: (bundle.data.point_reminders ?? []).length,
+      reminders: selectRestorableReminders(db, bundle).length,
       settings: safeSettingsCount,
       vocab_progress: (bundle.data.vocab_progress ?? []).length,
-      custom_questions: (bundle.data.custom_pack?.question_items ?? []).length,
+      custom_questions: countNewCustomQuestions(db, bundle.data.custom_pack),
     },
     notesPreview,
   };
@@ -489,31 +726,27 @@ export function previewRestoreBundle(
 export function applyRestoreBundle(
   db: Database.Database,
   bundle: ExportBundle,
-  options: {
-    userAlias?: string;
-    excludeNoteIds?: string[];
-    overwriteNewerNoteIds?: string[];
-  } = {},
+  options: RestoreNoteSelection & { userAlias?: string } = {},
+): RestorePreviewResult & { applied: boolean } {
+  return db.transaction(() => restoreInTransaction(db, bundle, options)).immediate();
+}
+
+function restoreInTransaction(
+  db: Database.Database,
+  bundle: ExportBundle,
+  options: RestoreNoteSelection & { userAlias?: string },
 ): RestorePreviewResult & { applied: boolean } {
   const userAlias = options.userAlias ?? bundle.user_alias ?? "local-learner";
-  const preview = previewRestoreBundle(db, bundle, userAlias);
-  if (!preview.valid) {
+  const { retestPlan, ...preview } = buildRestorePlan(db, bundle, userAlias, options);
+  if (!retestPlan) {
     return { ...preview, applied: false };
   }
 
-  const excluded = new Set(options.excludeNoteIds ?? []);
-  const forceOverwrite = new Set(options.overwriteNewerNoteIds ?? []);
-  const skipNoteIds = new Set(
-    preview.notesPreview
-      .filter(
-        (n) =>
-          n.blockedByTombstone ||
-          excluded.has(n.note_id) ||
-          (n.newerLocalExists && !forceOverwrite.has(n.note_id)),
-      )
-      .map((n) => n.note_id),
+  const allowedNoteIds = new Set(
+    selectRestorableNotes(preview.notesPreview, options).map((note) => note.note_id),
   );
 
+  let addedCustomQuestions = 0;
   const tx = db.transaction(() => {
     // 0. Restore user-owned custom pack ('user-notes-custom') in strict FK order before notes/attempts
     const cp = bundle.data.custom_pack;
@@ -611,7 +844,7 @@ export function applyRestoreBundle(
         if (String(q.pack_id) !== "user-notes-custom") continue;
         if (!validCustomConceptIds.has(String(q.concept_id))) continue;
         if (!validCustomFamilyIds.has(String(q.family_id))) continue;
-        insQ.run(
+        addedCustomQuestions += insQ.run(
           q.question_id,
           "user-notes-custom",
           q.family_id,
@@ -630,7 +863,7 @@ export function applyRestoreBundle(
           q.rubric_version,
           q.status,
           q.errata_version ?? null,
-        );
+        ).changes;
       }
 
       // Also restore any sealed custom retest variants from the AES-256-GCM envelope
@@ -705,32 +938,8 @@ export function applyRestoreBundle(
         );
       }
 
-      // Refresh counts_json for user-notes-custom from actual SQLite rows
-      const cCnt = (
-        db.prepare("SELECT COUNT(*) AS n FROM concepts WHERE pack_id = 'user-notes-custom'").get() as { n: number }
-      ).n;
-      const fCnt = (
-        db.prepare("SELECT COUNT(*) AS n FROM question_families WHERE pack_id = 'user-notes-custom'").get() as { n: number }
-      ).n;
-      const qCnt = (
-        db.prepare("SELECT COUNT(*) AS n FROM question_items WHERE pack_id = 'user-notes-custom'").get() as { n: number }
-      ).n;
-      const rCnt = (
-        db
-          .prepare(
-            `SELECT COUNT(*) AS n FROM rubric_points rp
-             JOIN question_items q ON q.question_id = rp.question_id
-             WHERE q.pack_id = 'user-notes-custom'`,
-          )
-          .get() as { n: number }
-      ).n;
       db.prepare("UPDATE content_packs SET counts_json = ? WHERE pack_id = 'user-notes-custom'").run(
-        JSON.stringify({
-          concepts: cCnt,
-          question_families: fCnt,
-          question_items: qCnt,
-          rubric_points: rCnt,
-        }),
+        JSON.stringify(getStoredPackCounts(db, "user-notes-custom")),
       );
     }
 
@@ -757,7 +966,7 @@ export function applyRestoreBundle(
       ) VALUES (?,?,?,?,?,?,?,?,?)`,
     );
     for (const n of bundle.data.user_notes ?? []) {
-      if (skipNoteIds.has(n.note_id)) continue;
+      if (!allowedNoteIds.has(n.note_id)) continue;
       insertNote.run(
         n.note_id,
         n.user_alias,
@@ -772,19 +981,12 @@ export function applyRestoreBundle(
     }
 
     // Restore point_reminders (newer wins)
-    const getReminder = db.prepare(
-      "SELECT updated_at FROM point_reminders WHERE user_alias = ? AND stable_point_id = ?",
-    );
     const insertReminder = db.prepare(
       `INSERT OR REPLACE INTO point_reminders (
         reminder_id, user_alias, stable_point_id, concept_id, content, updated_at
       ) VALUES (?,?,?,?,?,?)`,
     );
-    for (const rem of bundle.data.point_reminders ?? []) {
-      const local = getReminder.get(rem.user_alias, rem.stable_point_id) as
-        | { updated_at: number }
-        | undefined;
-      if (local && local.updated_at > rem.updated_at) continue;
+    for (const rem of selectRestorableReminders(db, bundle)) {
       insertReminder.run(
         rem.reminder_id,
         rem.user_alias,
@@ -926,6 +1128,13 @@ export function applyRestoreBundle(
       );
     }
 
+    const findRestoredAttempt = db.prepare("SELECT * FROM practice_attempts WHERE attempt_id = ?");
+    const requireRestoredAttempt = (attempt: BackupRow) => {
+      const restored = findRestoredAttempt.get(attempt.attempt_id) as BackupRow | undefined;
+      if (!sameStoredAttempt(restored, attempt)) {
+        throw new Error("复测作答未能完整恢复，未应用本次备份。");
+      }
+    };
     const insertSched = db.prepare(
       `INSERT OR IGNORE INTO retest_schedules (
         schedule_id, user_alias, exam_scope_id, concept_id, stable_point_id,
@@ -935,6 +1144,9 @@ export function applyRestoreBundle(
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
     for (const s of bundle.data.retest_schedules ?? []) {
+      if (retestPlan.skippedNewSchedules.has(s.schedule_id)) continue;
+      const completionAttempt = retestPlan.newCompletionAttempts.get(s.schedule_id);
+      if (completionAttempt) requireRestoredAttempt(completionAttempt);
       let sealedQid: unknown = s.sealed_question_id ?? null;
       let schedStatus = String(s.status ?? "scheduled");
       const sourcesStr = String(s.sources_json ?? "[]");
@@ -975,11 +1187,11 @@ export function applyRestoreBundle(
               .prepare(
                 `SELECT q.question_id
                  FROM question_items q
-                 JOIN content_packs p ON p.pack_id = q.pack_id
-                 WHERE p.enabled = 1 AND q.family_id = ? AND q.role = 'sealed_variant' AND q.status = 'active'
+                 WHERE q.family_id = ? AND q.concept_id = ?
+                   AND q.role = 'sealed_variant' AND q.status = 'active'
                  ORDER BY q.question_id ASC`,
               )
-              .all(familyId) as Array<{ question_id: string }>
+              .all(familyId, String(s.concept_id)) as Array<{ question_id: string }>
           ).find((c) => !usedIds.has(c.question_id));
           if (candidate) {
             sealedQid = candidate.question_id;
@@ -1007,6 +1219,18 @@ export function applyRestoreBundle(
         s.created_at,
         s.updated_at,
       );
+    }
+
+    if (retestPlan.completions.length > 0) {
+      const markCompleted = db.prepare(
+        `UPDATE retest_schedules
+         SET status = 'completed', completed_attempt_id = ?, updated_at = ?
+         WHERE schedule_id = ?`,
+      );
+      for (const { attempt, completedAt, scheduleId } of retestPlan.completions) {
+        requireRestoredAttempt(attempt);
+        markCompleted.run(attempt.attempt_id, completedAt, scheduleId);
+      }
     }
 
     const insertSession = db.prepare(
@@ -1080,7 +1304,11 @@ export function applyRestoreBundle(
   tx();
   rebuildNotesFts(db);
   rebuildContentFts(db);
-  return { ...preview, applied: true };
+  return {
+    ...preview,
+    applied: true,
+    restorableCounts: { ...preview.restorableCounts, custom_questions: addedCustomQuestions },
+  };
 }
 
 /**

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { PracticeJudgeInputSchema } from "@kaoyan-open/kernel-schema";
+import { PracticeContentChangedError, PracticeJudgeInputSchema } from "@kaoyan-open/kernel-schema";
 import { getDb, submitPracticeJudgment } from "@kaoyan-open/app-core";
 import { guardWriteRequest } from "@/server/http";
 
@@ -20,7 +20,7 @@ export async function POST(request: Request) {
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : "保存核对结果失败" },
-      { status: 400 },
+      { status: err instanceof PracticeContentChangedError ? 409 : 400 },
     );
   }
 }

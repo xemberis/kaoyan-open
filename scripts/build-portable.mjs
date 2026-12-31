@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { writePortableChecksums } from "./portable-integrity.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -15,11 +15,7 @@ if (process.platform !== "win32") {
 const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
 const bundleName = `kaoyan-open-portable-win64`;
 const distRoot = path.join(repoRoot, "dist-portable");
-const outDir = path.join(distRoot, bundleName);
-
-function sha256File(filePath) {
-  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-}
+const finalDir = path.join(distRoot, bundleName);
 
 const SKIP_COPY_NAMES = new Set([
   "data-local",
@@ -30,36 +26,114 @@ const SKIP_COPY_NAMES = new Set([
   "tmp-test",
   "dist-portable",
   ".git",
-  ".env",
-  ".env.local",
 ]);
 
-function copyTreeSafe(src, dst) {
+function isExcludedCopyName(name) {
+  const normalized = name.toLowerCase();
+  return SKIP_COPY_NAMES.has(normalized) || normalized === ".env" || normalized.startsWith(".env.");
+}
+
+function relativeInsideDirectory(root, entry) {
+  const relative = path.relative(root, entry);
+  if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) return null;
+  return relative;
+}
+
+function copyTreeSafe(src, dst, root = path.resolve(src), ancestors = new Set()) {
+  const canonical = fs.realpathSync(src);
+  const relative = relativeInsideDirectory(root, canonical);
+  if (relative === null || relative.split(path.sep).some(isExcludedCopyName)) {
+    throw new Error("[portable] 复制源包含指向允许范围之外或被排除资源的链接。");
+  }
+  if (ancestors.has(canonical)) {
+    throw new Error("[portable] 复制源包含目录循环链接。");
+  }
+  ancestors.add(canonical);
   fs.mkdirSync(dst, { recursive: true });
-  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-    if (SKIP_COPY_NAMES.has(ent.name)) continue;
-    // Strip Next.js build cache (.next/cache) so portable ZIP never ships ~58MB of build cache
-    if (ent.name === "cache" && path.basename(src) === ".next") continue;
-    const sPath = path.join(src, ent.name);
+  for (const ent of fs.readdirSync(canonical, { withFileTypes: true })) {
+    if (isExcludedCopyName(ent.name)) continue;
+    if (ent.name === "cache" && path.basename(canonical) === ".next") continue;
+    const sPath = path.join(canonical, ent.name);
     const dPath = path.join(dst, ent.name);
-    if (ent.isSymbolicLink()) {
-      const real = fs.realpathSync(sPath);
-      const stat = fs.statSync(real);
-      if (stat.isDirectory()) {
-        copyTreeSafe(real, dPath);
-      } else {
-        fs.copyFileSync(real, dPath);
-      }
-      continue;
+    const source = ent.isSymbolicLink() ? fs.realpathSync(sPath) : sPath;
+    const sourceRelative = relativeInsideDirectory(root, source);
+    const parts = sourceRelative?.split(path.sep);
+    if (!parts || parts.some(isExcludedCopyName) ||
+        parts.some((part, index) => part === ".next" && parts[index + 1] === "cache")) {
+      throw new Error("[portable] 复制源包含指向允许范围之外或被排除资源的链接。");
     }
-    if (ent.isDirectory()) {
-      copyTreeSafe(sPath, dPath);
-    } else {
-      fs.copyFileSync(sPath, dPath);
-    }
+    const type = ent.isSymbolicLink() ? fs.statSync(source) : ent;
+    if (type.isDirectory()) copyTreeSafe(source, dPath, root, ancestors);
+    else if (type.isFile()) fs.copyFileSync(source, dPath);
+    else throw new Error("[portable] 复制源包含不支持的文件类型。");
+  }
+  ancestors.delete(canonical);
+}
+
+function checkPreviousOutput() {
+  const distType = fs.lstatSync(distRoot, { throwIfNoEntry: false });
+  if (distType && !distType.isDirectory()) {
+    throw new Error("[portable] dist-portable 必须是普通目录。");
+  }
+  const type = fs.lstatSync(finalDir, { throwIfNoEntry: false });
+  if (!type) return;
+  if (!type.isDirectory() || fs.readdirSync(finalDir).some(isExcludedCopyName)) {
+    throw new Error("[portable] 目标目录包含本地数据、日志等文件，或不是普通目录。请先保留并移出该目录。");
   }
 }
 
+function publishArtifacts(stagingDir, artifacts) {
+  const backupDir = path.join(stagingDir, "previous");
+  fs.mkdirSync(backupDir);
+  const backedUp = [];
+  const published = [];
+  try {
+    for (const artifact of artifacts) {
+      const type = fs.lstatSync(artifact.destination, { throwIfNoEntry: false });
+      if (!type) continue;
+      if (artifact.destination === finalDir ? !type.isDirectory() : !type.isFile()) {
+        throw new Error("[portable] 输出路径与发行物类型不符，保留原目标。");
+      }
+      const backup = path.join(backupDir, path.basename(artifact.destination));
+      fs.renameSync(artifact.destination, backup);
+      backedUp.push({ ...artifact, backup });
+      if (artifact.destination === finalDir && fs.readdirSync(backup).some(isExcludedCopyName)) {
+        throw new Error("[portable] 原输出目录出现本地文件，恢复原目录并停止替换。");
+      }
+    }
+    for (const artifact of artifacts) {
+      fs.renameSync(artifact.source, artifact.destination);
+      published.push(artifact);
+    }
+  } catch (error) {
+    let rollbackFailed = false;
+    for (const { source, destination } of published.reverse()) {
+      try {
+        fs.renameSync(destination, source);
+      } catch {
+        rollbackFailed = true;
+      }
+    }
+    for (const { backup, destination } of backedUp.reverse()) {
+      try {
+        if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
+          rollbackFailed = true;
+        } else {
+          fs.renameSync(backup, destination);
+        }
+      } catch {
+        rollbackFailed = true;
+      }
+    }
+    if (rollbackFailed) {
+      keepStaging = true;
+      console.error(`[portable] 自动恢复不完整，上一版保存在 ${path.basename(stagingDir)}/previous。`);
+    }
+    throw error;
+  }
+}
+
+checkPreviousOutput();
 console.log("[portable] 1/5 构建 Next.js 独立运行产物 (KAOYAN_OPEN_STANDALONE=1)...");
 const buildRes = spawnSync(process.execPath, [path.join(repoRoot, "scripts", "run-next.mjs"), "build"], {
   cwd: repoRoot,
@@ -78,13 +152,46 @@ if (buildRes.status !== 0) {
 const webNextDir = path.join(repoRoot, "apps", "web", ".next");
 const standaloneDir = path.join(webNextDir, "standalone");
 const standaloneServer = path.join(standaloneDir, "apps", "web", "server.js");
-if (!fs.existsSync(standaloneServer)) {
+if (!fs.statSync(standaloneServer, { throwIfNoEntry: false })?.isFile()) {
   console.error(`[portable] 未找到 standalone 入口文件: ${standaloneServer}`);
   process.exit(1);
 }
+const staticSrc = path.join(webNextDir, "static");
+const buildIdSrc = path.join(webNextDir, "BUILD_ID");
+const standaloneBuildIdSrc = path.join(path.dirname(standaloneServer), ".next", "BUILD_ID");
+const buildId = fs.existsSync(buildIdSrc) ? fs.readFileSync(buildIdSrc, "utf8").trim() : "";
+const standaloneBuildId = fs.existsSync(standaloneBuildIdSrc)
+  ? fs.readFileSync(standaloneBuildIdSrc, "utf8").trim()
+  : "";
+if (!buildId || standaloneBuildId !== buildId) {
+  throw new Error("[portable] 独立服务与前端构建号不一致或缺失。");
+}
+if (!fs.statSync(staticSrc, { throwIfNoEntry: false })?.isDirectory() || !fs.readdirSync(staticSrc).length) {
+  throw new Error("[portable] 缺少 Next.js 前端静态资源。");
+}
 
 console.log("[portable] 2/5 组装绿色免安装目录...");
-fs.rmSync(outDir, { recursive: true, force: true });
+fs.mkdirSync(distRoot, { recursive: true });
+if (!fs.lstatSync(distRoot).isDirectory()) {
+  throw new Error("[portable] dist-portable 必须是普通目录。");
+}
+const stagingDir = fs.mkdtempSync(path.join(distRoot, ".portable-build-"));
+const outDir = path.join(stagingDir, bundleName);
+let keepStaging = false;
+process.on("exit", () => {
+  if (keepStaging) return;
+  try {
+    const target = fs.realpathSync(stagingDir);
+    if (path.dirname(target) !== fs.realpathSync(distRoot) ||
+        path.basename(target) !== path.basename(stagingDir) ||
+        !fs.lstatSync(stagingDir).isDirectory()) {
+      throw new Error("invalid staging directory");
+    }
+    fs.rmSync(target, { recursive: true, force: true });
+  } catch {
+    console.warn(`[portable] 暂存目录未能清理：${path.basename(stagingDir)}`);
+  }
+});
 fs.mkdirSync(outDir, { recursive: true });
 
 // 1) Bundled Node.js executable (ABI-matched with compiled better_sqlite3.node) + Node.js LICENSE
@@ -107,21 +214,13 @@ fs.copyFileSync(nodeLicenseSrc, path.join(runtimeDir, "NODE-LICENSE.txt"));
 const appDir = path.join(outDir, "app");
 copyTreeSafe(standaloneDir, appDir);
 
-const staticSrc = path.join(webNextDir, "static");
 const staticDst = path.join(appDir, "apps", "web", ".next", "static");
-if (fs.existsSync(staticSrc)) {
-  copyTreeSafe(staticSrc, staticDst);
-}
+copyTreeSafe(staticSrc, staticDst);
 const publicSrc = path.join(repoRoot, "apps", "web", "public");
 const publicDst = path.join(appDir, "apps", "web", "public");
 if (fs.existsSync(publicSrc)) {
   copyTreeSafe(publicSrc, publicDst);
 }
-const buildIdSrc = path.join(webNextDir, "BUILD_ID");
-const buildId = fs.existsSync(buildIdSrc) ? fs.readFileSync(buildIdSrc, "utf8").trim() : "portable";
-fs.mkdirSync(path.join(appDir, "apps", "web", ".next"), { recursive: true });
-fs.writeFileSync(path.join(appDir, "apps", "web", ".next", "BUILD_ID"), `${buildId}\n`, "utf8");
-
 // 3) Native better-sqlite3 addon guard (ensure compiled .node binary & runtime helpers exist)
 const nativeCheck = path.join(
   appDir,
@@ -264,7 +363,7 @@ const out = fs.openSync(logFile, "a");
 const serverEntry = path.join(root, "app", "apps", "web", "server.js");
 
 if (!fs.existsSync(serverEntry)) {
-  console.error("[portable-launch] 未找到服务入口:", serverEntry);
+  console.error("[portable-launch] 未找到服务入口，请重新解压完整便携包。");
   process.exit(1);
 }
 
@@ -288,70 +387,13 @@ fs.writeFileSync(path.join(logsDir, "server.pid"), String(child.pid), "utf8");
 console.log(\`[portable-launch] 已启动本机便携服务 PID \${child.pid} -> http://127.0.0.1:\${port}\`);
 `;
 
-const portableWaitScript = `import fs from "node:fs";
-import path from "node:path";
-
-const args = process.argv.slice(2);
-const matchBuild = args.includes("--match-build");
-const positional = args.filter((a) => !a.startsWith("--"));
-const url = positional[0] || "http://127.0.0.1:3120/api/health";
-const timeoutMs = Number(positional[1] || 30000);
-const root = (process.env.KAOYAN_OPEN_ROOT || process.cwd()).replace(/[\\\\/]+$/, "");
-const deadline = Date.now() + timeoutMs;
-
-let expectedBuildId = null;
-if (matchBuild) {
-  const buildIdPath = path.join(root, "app", "apps", "web", ".next", "BUILD_ID");
-  if (fs.existsSync(buildIdPath)) {
-    expectedBuildId = fs.readFileSync(buildIdPath, "utf8").trim() || null;
-  }
-}
-
-async function fetchWithTimeout(targetUrl, ms) {
-  const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), ms);
-  try {
-    return await fetch(targetUrl, { signal: ac.signal });
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-while (Date.now() < deadline) {
-  try {
-    const res = await fetchWithTimeout(url, 2000);
-    if (res.ok) {
-      if (matchBuild && expectedBuildId) {
-        const data = await res.json().catch(() => null);
-        if (data?.app !== "kaoyan-open") {
-          console.error("[portable-wait] 检测到端口已被其他程序占用，请更换端口（例如 set PORT=3121）后重试。");
-          process.exit(3);
-        }
-        if ((data?.buildId ?? null) !== expectedBuildId) {
-          console.log("[portable-wait] 检测到旧版本服务，准备重启...");
-          process.exit(2);
-        }
-      } else {
-        await res.body?.cancel();
-      }
-      console.log(\`[portable-wait] 服务已就绪: \${url}\`);
-      process.exit(0);
-    }
-  } catch {
-    // retry
-  }
-  await new Promise((r) => setTimeout(r, 250));
-}
-
-console.error(\`[portable-wait] 等待服务就绪超时: \${url}\`);
-process.exit(1);
-`;
-
 const portableSelfCheckScript = `import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import net from "node:net";
 import path from "node:path";
+import { computePackChecksum, stableStringify } from "./pack-checksum.mjs";
+import { verifyPortableChecksums } from "./portable-integrity.mjs";
 
 const root = (process.env.KAOYAN_OPEN_ROOT || process.cwd()).replace(/[\\\\/]+$/, "");
 const port = Number(process.env.PORT || 3120);
@@ -365,32 +407,18 @@ function fail(title, detail) {
   console.error(\`  [FAIL] \${title} — \${detail}\`);
 }
 
-function stableStringify(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
-  const keys = Object.keys(value).sort();
-  return "{" + keys.map((k) => \`\${JSON.stringify(k)}:\${stableStringify(value[k])}\`).join(",") + "}";
-}
-
 console.log("\\n=== 心理学考研工具开源版 · 便携包离线自检 ===\\n");
 
 // 1. Runtime check
 pass("内置 Node 运行时", \`\${process.version} (\${process.platform}/\${process.arch})\`);
 
-// 2. Core app files & third-party licenses
-const serverEntry = path.join(root, "app", "apps", "web", "server.js");
-const staticDir = path.join(root, "app", "apps", "web", ".next", "static");
-const nodeLicenseFile = path.join(root, "runtime", "NODE-LICENSE.txt");
-const noticesFile = path.join(root, "THIRD-PARTY-NOTICES.txt");
-if (
-  fs.existsSync(serverEntry) &&
-  fs.existsSync(staticDir) &&
-  fs.existsSync(nodeLicenseFile) &&
-  fs.existsSync(noticesFile)
-) {
-  pass("前端产物与第三方许可完整", "server.js、.next/static、NODE-LICENSE.txt 与 THIRD-PARTY-NOTICES.txt 均就绪");
-} else {
-  fail("前端产物或第三方许可缺失", "请重新解压完整便携包");
+// 2. Verify shipped files before loading the native module.
+try {
+  const count = await verifyPortableChecksums(root, process.platform === "win32" ? "node.exe" : "node");
+  pass("便携发行文件校验", \`\${count} 个发行文件通过 SHA-256 检查\`);
+} catch (err) {
+  fail("便携发行文件校验", err instanceof Error ? err.message : String(err));
+  process.exit(1);
 }
 
 // 3. Native SQLite + FTS5 self-test
@@ -425,11 +453,8 @@ if (fs.existsSync(packsDir)) {
       const concepts = JSON.parse(fs.readFileSync(path.join(dir, "concepts.json"), "utf8"));
       const questions = JSON.parse(fs.readFileSync(path.join(dir, "questions.json"), "utf8"));
       const rubrics = JSON.parse(fs.readFileSync(path.join(dir, "rubrics.json"), "utf8"));
-      const { checksum_sha256, ...manifestNoHash } = manifest;
-      const computed = createHash("sha256")
-        .update(stableStringify({ manifest: manifestNoHash, examScopes, concepts, questions, rubrics }), "utf8")
-        .digest("hex");
-      if (computed === checksum_sha256) {
+      const computed = computePackChecksum({ manifest, examScopes, concepts, questions, rubrics });
+      if (computed === manifest.checksum_sha256) {
         verifiedPacks += 1;
         pass(\`内容包验签 (\${manifest.pack_id})\`, \`v\${manifest.pack_version} · SHA-256 一致\`);
       } else {
@@ -508,7 +533,13 @@ console.log("全部离线自检通过！可直接双击 start.bat 启动学习�
 `;
 
 fs.writeFileSync(path.join(portableScriptsDir, "portable-launch.mjs"), portableLaunchScript, "utf8");
-fs.writeFileSync(path.join(portableScriptsDir, "portable-wait.mjs"), portableWaitScript, "utf8");
+fs.copyFileSync(path.join(repoRoot, "scripts", "wait-ready.mjs"), path.join(portableScriptsDir, "portable-wait.mjs"));
+fs.copyFileSync(path.join(repoRoot, "scripts", "local-instance.mjs"), path.join(portableScriptsDir, "local-instance.mjs"));
+fs.copyFileSync(path.join(repoRoot, "scripts", "portable-integrity.mjs"), path.join(portableScriptsDir, "portable-integrity.mjs"));
+fs.copyFileSync(
+  path.join(repoRoot, "packages", "kernel-schema", "src", "pack-checksum.js"),
+  path.join(portableScriptsDir, "pack-checksum.mjs"),
+);
 fs.writeFileSync(path.join(portableScriptsDir, "portable-self-check.mjs"), portableSelfCheckScript, "utf8");
 
 // Pure ASCII .bat launchers with UTF-8 codepage
@@ -537,13 +568,18 @@ echo.
 "%NODE_BIN%" scripts\\portable-wait.mjs "%URL%/api/health" 1200 --match-build >nul 2>&1
 if "%errorlevel%"=="0" goto :open_browser
 if "%errorlevel%"=="3" (
-  echo  [ERROR] 端口 %PORT% 已被本机其他程序占用，请勿强制结束该程序；请先执行 set PORT=3121 再运行 start.bat。
+  echo  [ERROR] 无法确认端口 %PORT% 上的服务使用本安装及指定数据。请执行 set PORT=3121 后重试。
+  goto :failed
+)
+if "%errorlevel%"=="4" (
+  echo  [ERROR] 旧服务无法报告所属实例。请从原文件夹手动停服，或执行 set PORT=3121 后重试。
   goto :failed
 )
 if "%errorlevel%"=="2" (
-  echo  检测到新版便携包，正在重启本机服务...
-  call stop.bat >nul 2>&1
+  echo  [ERROR] 本目录仍在运行旧构建。请手动停服后重试，或执行 set PORT=3121。
+  goto :failed
 )
+if not "%errorlevel%"=="1" goto :failed
 echo  正在启动本机离线服务 (127.0.0.1:%PORT%) ...
 "%NODE_BIN%" scripts\\portable-launch.mjs %PORT%
 if not "%errorlevel%"=="0" goto :failed
@@ -686,51 +722,21 @@ fs.writeFileSync(
   "utf8",
 );
 
-// Write PORTABLE_SHA256SUMS.txt over key portable deliverables
-const hashTargets = [
-  path.join("runtime", nodeBinName),
-  path.join("runtime", "NODE-LICENSE.txt"),
-  "THIRD-PARTY-NOTICES.txt",
-  "start.bat",
-  "stop.bat",
-  "self-check.bat",
-  "README-PORTABLE.txt",
-  "PORTABLE_MANIFEST.json",
-  "LICENSE",
-  "CONTENT-LICENSE.md",
-  path.join("scripts", "portable-launch.mjs"),
-  path.join("scripts", "portable-wait.mjs"),
-  path.join("scripts", "portable-self-check.mjs"),
-  path.join("app", "apps", "web", "server.js"),
-];
-function collectPackFiles(relDir) {
-  const full = path.join(outDir, relDir);
-  if (!fs.existsSync(full)) return;
-  for (const ent of fs.readdirSync(full, { withFileTypes: true })) {
-    const childRel = path.join(relDir, ent.name);
-    if (ent.isDirectory()) collectPackFiles(childRel);
-    else hashTargets.push(childRel);
-  }
-}
-collectPackFiles("content-packs");
-collectPackFiles("optional-packs");
+await writePortableChecksums(outDir, nodeBinName);
 
-const sumLines = hashTargets
-  .sort()
-  .filter((rel) => fs.existsSync(path.join(outDir, rel)))
-  .map((rel) => `${sha256File(path.join(outDir, rel))}  ${rel.replace(/\\/g, "/")}`);
-fs.writeFileSync(path.join(outDir, "PORTABLE_SHA256SUMS.txt"), sumLines.join("\n") + "\n", "utf8");
-
+const artifacts = [{ source: outDir, destination: finalDir }];
+let zipPath;
 if (wantZip && process.platform === "win32") {
   console.log("[portable] 5/5 压缩生成 .zip 便携发行包...");
-  const zipPath = path.join(distRoot, `${bundleName}-v${pkg.version}.zip`);
-  fs.rmSync(zipPath, { force: true });
+  const zipName = `${bundleName}-v${pkg.version}.zip`;
+  zipPath = path.join(distRoot, zipName);
+  const stagedZip = path.join(stagingDir, zipName);
   const zipRes = spawnSync(
     "powershell.exe",
     [
       "-NoProfile",
       "-Command",
-      `Compress-Archive -Path '${outDir.replace(/'/g, "''")}' -DestinationPath '${zipPath.replace(/'/g, "''")}' -Force`,
+      `Compress-Archive -Path '${outDir.replace(/'/g, "''")}' -DestinationPath '${stagedZip.replace(/'/g, "''")}' -Force`,
     ],
     { stdio: "inherit" },
   );
@@ -738,9 +744,15 @@ if (wantZip && process.platform === "win32") {
     console.error("[portable] 生成 .zip 失败");
     process.exit(zipRes.status ?? 1);
   }
-  console.log(`[portable] 已生成压缩包: ${zipPath}`);
+  if (!fs.statSync(stagedZip, { throwIfNoEntry: false })?.size) {
+    throw new Error("[portable] 未生成完整的 .zip 文件。");
+  }
+  artifacts.push({ source: stagedZip, destination: zipPath });
 } else {
   console.log("[portable] 5/5 完成目录构建（如需同步打 zip 可加 --zip 参数）。");
 }
 
-console.log(`[portable] PASS -> ${outDir} (packs=${packsInfo.length}, files=${manifestObj.fileCount})`);
+checkPreviousOutput();
+publishArtifacts(stagingDir, artifacts);
+if (zipPath) console.log(`[portable] 已生成压缩包: ${zipPath}`);
+console.log(`[portable] PASS -> ${finalDir} (packs=${packsInfo.length}, files=${manifestObj.fileCount})`);

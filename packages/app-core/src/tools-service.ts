@@ -1,6 +1,7 @@
 import type Database from "better-sqlite3";
 import fs from "node:fs";
 import path from "node:path";
+import { getLocalInstanceId } from "../../../scripts/local-instance.mjs";
 import {
   BYOK_PRESETS,
   auditAiAnalysisOutput,
@@ -48,6 +49,7 @@ function readDiskBuildId(): string {
   try {
     const root = resolveRepoRoot();
     const candidates = [
+      path.join(process.cwd(), ".next", "BUILD_ID"),
       path.join(root, "apps", "web", ".next", "BUILD_ID"),
       path.join(root, "app", "apps", "web", ".next", "BUILD_ID"),
     ];
@@ -64,6 +66,7 @@ function readDiskBuildId(): string {
 const SERVER_BUILD_ID = readDiskBuildId();
 
 export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER_ALIAS) {
+  const root = resolveRepoRoot();
   const packs = listInstalledPacks(db);
   const enabledPacks = packs.filter((p) => p.enabled === 1);
   const onlyDemoPack =
@@ -102,7 +105,10 @@ export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER
     (
       db
         .prepare(
-          "SELECT COUNT(*) AS c FROM mastery_ledger WHERE user_alias = ? AND recovered_count > 0",
+          `SELECT COUNT(*) AS c FROM mastery_ledger l
+           JOIN concepts c ON c.concept_id = l.concept_id
+           JOIN content_packs p ON p.pack_id = c.pack_id
+           WHERE l.user_alias = ? AND l.recovered_count > 0 AND p.enabled = 1`,
         )
         .get(userAlias) as { c: number }
     )?.c ?? 0,
@@ -118,7 +124,11 @@ export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER
 
   const schedRows = db
     .prepare(
-      "SELECT window_start_at, window_end_at, status, sources_json FROM retest_schedules WHERE user_alias = ? AND status IN ('scheduled','dispatched')",
+      `SELECT s.window_start_at, s.window_end_at, s.status, s.sources_json
+       FROM retest_schedules s
+       JOIN concepts c ON c.concept_id = s.concept_id
+       JOIN content_packs p ON p.pack_id = c.pack_id
+       WHERE s.user_alias = ? AND s.status IN ('scheduled','dispatched') AND p.enabled = 1`,
     )
     .all(userAlias) as Array<{
     window_start_at: number;
@@ -186,7 +196,8 @@ export function getHealthSummary(db: Database.Database, userAlias = DEFAULT_USER
     ok: true,
     app: "kaoyan-open",
     dbReady: true,
-    portableMode: fs.existsSync(path.join(resolveRepoRoot(), "PORTABLE_MANIFEST.json")),
+    portableMode: fs.existsSync(path.join(root, "PORTABLE_MANIFEST.json")),
+    instanceId: getLocalInstanceId(root, db.name),
     buildId: SERVER_BUILD_ID,
     schemaVersion: SUPPORTED_SCHEMA_VERSION,
     dbUserVersion: Number(db.pragma("user_version", { simple: true }) || 0),
@@ -305,7 +316,7 @@ export function handleRestoreAction(
     }
     return { ok: result.valid, ...result };
   }
-  const preview = previewRestoreBundle(db, body.bundle, userAlias);
+  const preview = previewRestoreBundle(db, body.bundle, userAlias, body);
   return { ok: preview.valid, ...preview };
 }
 

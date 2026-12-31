@@ -22,8 +22,10 @@ import {
 import {
   DEFAULT_USER_ALIAS,
   comparePackChapterOrder,
+  getAppSettings,
   getEffectiveNow,
   loadEvidenceRecords,
+  parseExamDateMs,
   scheduleNextForMissedPoint,
   syncMasteryLedger,
 } from "./runtime";
@@ -39,7 +41,11 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
   const schedules = (
     db
       .prepare(
-        "SELECT * FROM retest_schedules WHERE user_alias = ? ORDER BY due_at ASC",
+        `SELECT s.*, p.enabled AS pack_enabled
+         FROM retest_schedules s
+         LEFT JOIN concepts c ON c.concept_id = s.concept_id
+         LEFT JOIN content_packs p ON p.pack_id = c.pack_id
+         WHERE s.user_alias = ? ORDER BY s.due_at ASC`,
       )
       .all(userAlias) as Array<Record<string, unknown>>
   ).map((s) => {
@@ -55,6 +61,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
       schedule_id: String(s.schedule_id),
       concept_id: String(s.concept_id),
       stable_point_id: String(s.stable_point_id),
+      pack_enabled: s.pack_enabled === 1,
       sources,
       status: String(s.status),
       window_state: windowState,
@@ -66,11 +73,12 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     };
   });
 
-  const evidenceSchedules = schedules.filter((s) =>
+  const allEvidenceSchedules = schedules.filter((s) =>
     s.sources.includes("evidence_retest"),
   );
+  const evidenceSchedules = allEvidenceSchedules.filter((s) => s.pack_enabled);
   const selfReviewSchedules = schedules.filter(
-    (s) => !s.sources.includes("evidence_retest"),
+    (s) => s.pack_enabled && !s.sources.includes("evidence_retest"),
   );
 
   // Read persisted mastery_ledger directly (pure read-only!)
@@ -131,7 +139,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
 
   const attemptMetaMap = new Map<
     string,
-    { question_id: string; concept_id: string; submitted_at: number; answer_text: string }
+    { compatible_question_id: string | null; concept_id: string; submitted_at: number; answer_text: string }
   >();
   const questionMetaMap = new Map<string, { stem: string; reference_answer: string }>();
   const rubricMetaMap = new Map<
@@ -147,11 +155,17 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
   if (pendingLatest.length > 0) {
     const aRows = db
       .prepare(
-        "SELECT attempt_id, question_id, concept_id, submitted_at, answer_text FROM practice_attempts WHERE user_alias = ?",
+        `SELECT a.attempt_id, q.question_id AS compatible_question_id, a.concept_id,
+                a.submitted_at, a.answer_text
+         FROM practice_attempts a
+         LEFT JOIN content_packs p ON p.pack_id = a.pack_id AND p.pack_version = a.pack_version
+         LEFT JOIN question_items q ON q.question_id = a.question_id AND q.pack_id = p.pack_id
+                                   AND q.question_version = a.question_version
+         WHERE a.user_alias = ?`,
       )
       .all(userAlias) as Array<{
       attempt_id: string;
-      question_id: string;
+      compatible_question_id: string | null;
       concept_id: string;
       submitted_at: number;
       answer_text: string;
@@ -161,7 +175,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     const qIds = [
       ...new Set(
         pendingLatest
-          .map((j) => attemptMetaMap.get(j.attempt_id)?.question_id)
+          .map((j) => attemptMetaMap.get(j.attempt_id)?.compatible_question_id)
           .filter((x): x is string => Boolean(x)),
       ),
     ];
@@ -201,7 +215,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
 
   const pendingItems = pendingLatest.map((j) => {
     const am = attemptMetaMap.get(j.attempt_id);
-    const qid = am?.question_id ?? "";
+    const qid = am?.compatible_question_id ?? "";
     const visibleToUser = qid ? isQuestionVisibleToUser(db, qid, userAlias, clock.now) : false;
     const qm = qid && visibleToUser ? questionMetaMap.get(qid) : undefined;
     const rm = qid && visibleToUser ? rubricMetaMap.get(`${qid}::${j.stable_point_id}`) : undefined;
@@ -269,10 +283,11 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     (sum, l) => sum + Number(l.self_review_count || 0),
     0,
   );
-  const missedDispatchCount = evidenceSchedules.filter(
+  // A pack toggle changes the active queues, not the learner's past outcomes.
+  const missedDispatchCount = allEvidenceSchedules.filter(
     (s) => s.status === "missed_dispatch",
   ).length;
-  const absentCount = evidenceSchedules.filter(
+  const absentCount = allEvidenceSchedules.filter(
     (s) => s.window_state === "absent_expired",
   ).length;
 
@@ -524,7 +539,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
   const openRetestPts = new Set(
     evidenceSchedules
       .filter((s) => s.window_state === "open" || s.window_state === "locked_early")
-      .map((s) => s.stable_point_id),
+      .map((s) => `${s.concept_id}::${s.stable_point_id}`),
   );
   const rawWrongRows = db
     .prepare(
@@ -568,7 +583,7 @@ export function getReviewSnapshot(db: Database.Database, userAlias = DEFAULT_USE
     const phase: "待复测" | "待巩固" | "已补回" =
       lInfo && lInfo.recovered_count > 0 && lInfo.m_score < 0.5
         ? "已补回"
-        : openRetestPts.has(ptId)
+        : openRetestPts.has(`${String(row.concept_id)}::${ptId}`)
           ? "待复测"
           : "待巩固";
     wrongBookItems.push({
@@ -677,15 +692,18 @@ export function getPointHistory(
     .prepare(
       `SELECT j.judgment_id, j.attempt_id, j.stable_point_id, j.verdict, j.judge_source,
               j.revision_type, j.supersedes_judgment_id, j.answer_excerpt, j.reason_note,
-              j.error_tag, j.created_at, a.question_id, a.attempt_role, a.answer_text,
-              a.submitted_at, a.is_effective_independent, q.stem
+              j.error_tag, j.created_at, j.rubric_version, a.question_id, a.question_version,
+              a.pack_version, a.attempt_role, a.answer_text, a.submitted_at, a.is_effective_independent, q.stem
        FROM point_judgments j
        JOIN practice_attempts a ON a.attempt_id = j.attempt_id
-       LEFT JOIN question_items q ON q.question_id = a.question_id
+       LEFT JOIN content_packs p ON p.pack_id = a.pack_id AND p.pack_version = a.pack_version
+       LEFT JOIN question_items q ON q.question_id = a.question_id AND q.pack_id = p.pack_id
+                                 AND q.question_version = a.question_version
        WHERE a.user_alias = ? AND j.stable_point_id = ?
+         AND (? IS NULL OR a.concept_id = ?)
        ORDER BY a.submitted_at DESC, j.created_at DESC`,
     )
-    .all(userAlias, options.stablePointId) as Array<Record<string, unknown>>;
+    .all(userAlias, options.stablePointId, options.conceptId ?? null, options.conceptId ?? null) as Array<Record<string, unknown>>;
 
   const reminderRow = db
     .prepare(
@@ -716,87 +734,113 @@ export function resolvePendingJudgment(
   },
   userAlias = DEFAULT_USER_ALIAS,
 ) {
-  const clock = getEffectiveNow(db);
-  const attempt = db
-    .prepare("SELECT * FROM practice_attempts WHERE attempt_id = ? AND user_alias = ?")
-    .get(input.attempt_id, userAlias) as Record<string, unknown> | undefined;
-  if (!attempt) return null;
+  return db.transaction(() => {
+    const clock = getEffectiveNow(db);
+    const attempt = db
+      .prepare("SELECT * FROM practice_attempts WHERE attempt_id = ? AND user_alias = ?")
+      .get(input.attempt_id, userAlias) as Record<string, unknown> | undefined;
+    if (!attempt) return null;
 
-  const prev = db
-    .prepare(
-      `SELECT * FROM point_judgments
-       WHERE attempt_id = ? AND stable_point_id = ?
-       ORDER BY created_at DESC LIMIT 1`,
-    )
-    .get(input.attempt_id, input.stable_point_id) as Record<string, unknown> | undefined;
+    const previous = db
+      .prepare(
+        `SELECT * FROM point_judgments
+         WHERE attempt_id = ? AND stable_point_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      )
+      .get(input.attempt_id, input.stable_point_id) as Record<string, unknown> | undefined;
+    const rubric = db
+      .prepare(
+        `SELECT r.rubric_version, r.evidence_locator
+         FROM rubric_points r JOIN question_items q ON q.question_id = r.question_id
+         JOIN content_packs p ON p.pack_id = q.pack_id
+         WHERE r.question_id = ? AND r.stable_point_id = ?
+           AND q.pack_id = ? AND q.question_version = ? AND p.pack_version = ? LIMIT 1`,
+      )
+      .get(attempt.question_id, input.stable_point_id, attempt.pack_id, attempt.question_version, attempt.pack_version) as
+      | { rubric_version: string; evidence_locator: string }
+      | undefined;
+    if (!previous && !rubric) throw new Error("该采分点与原作答不匹配。");
 
-  const rubric = db
-    .prepare(
-      "SELECT rubric_version, evidence_locator FROM rubric_points WHERE question_id = ? AND stable_point_id = ? LIMIT 1",
-    )
-    .get(String(attempt.question_id), input.stable_point_id) as
-    | { rubric_version: string; evidence_locator: string }
-    | undefined;
+    const excerpt = input.answer_excerpt ?? String(previous?.answer_excerpt ?? "");
+    const errorTag = input.error_tag ?? null;
+    const replay = previous &&
+      previous.verdict === input.verdict && previous.judge_source === input.judge_source &&
+      previous.revision_type === input.revision_type && previous.reason_note === input.reason_note &&
+      previous.answer_excerpt === excerpt && previous.error_tag === errorTag;
+    const judgmentId = replay ? String(previous.judgment_id) : `jdg-${randomUUID()}`;
+    const supersedes = replay ? previous.supersedes_judgment_id : previous?.judgment_id;
 
-  const newJudgmentId = `jdg-${randomUUID()}`;
-  let scheduled: Record<string, unknown> | null = null;
-
-  const tx = db.transaction(() => {
-    db.prepare(
-      `INSERT INTO point_judgments (
-        judgment_id, attempt_id, stable_point_id, rubric_version,
-        answer_excerpt, evidence_locator, verdict, judge_source,
-        revision_type, supersedes_judgment_id, reason_note, created_at, error_tag
-      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    ).run(
-      newJudgmentId,
-      input.attempt_id,
-      input.stable_point_id,
-      String(prev?.rubric_version ?? rubric?.rubric_version ?? "rubric-v1"),
-      input.answer_excerpt ?? String(prev?.answer_excerpt ?? ""),
-      String(prev?.evidence_locator ?? rubric?.evidence_locator ?? ""),
-      input.verdict,
-      input.judge_source,
-      input.revision_type,
-      prev ? String(prev.judgment_id) : null,
-      input.reason_note,
-      clock.now,
-      input.error_tag ?? null,
-    );
-
-    if (input.verdict === "missed") {
-      scheduled = scheduleNextForMissedPoint(db, {
-        userAlias,
-        examScopeId: String(attempt.exam_scope_id),
-        conceptId: String(attempt.concept_id),
-        familyId: String(attempt.family_id),
-        stablePointId: input.stable_point_id,
-        sourceAttemptId: input.attempt_id,
-        originalSubmittedAt: Number(attempt.submitted_at),
-        judgeSource: Boolean(attempt.is_effective_independent)
-          ? "verified_rubric"
-          : "self_eval",
-        now: clock.now,
-      });
+    let scheduled: Record<string, unknown> | null = null;
+    if (replay) {
+      if (input.verdict === "missed") {
+        const schedule = db.prepare(
+          `SELECT schedule_id, status, window_start_at, window_end_at, due_at, sources_json, sealed_question_id
+           FROM retest_schedules WHERE user_alias = ? AND source_attempt_id = ? AND stable_point_id = ?
+             AND created_at <= ? ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+        ).get(userAlias, input.attempt_id, input.stable_point_id, previous.created_at) as Record<string, unknown> | undefined;
+        if (schedule) {
+          const sources: string[] = JSON.parse(String(schedule.sources_json ?? "[]"));
+          const windowStartAt = Number(schedule.window_start_at);
+          scheduled = {
+            scheduleId: String(schedule.schedule_id),
+            source: sources.includes("evidence_retest") ? "evidence_retest" : "self_review",
+            status: String(schedule.status),
+            windowStartAt,
+            windowEndAt: Number(schedule.window_end_at),
+            dueAt: Number(schedule.due_at),
+            sealedQuestionId: clock.now >= windowStartAt ? schedule.sealed_question_id : null,
+            deduplicated: true,
+          };
+        }
+      }
+    } else {
+      db.prepare(
+        `INSERT INTO point_judgments (
+          judgment_id, attempt_id, stable_point_id, rubric_version,
+          answer_excerpt, evidence_locator, verdict, judge_source,
+          revision_type, supersedes_judgment_id, reason_note, created_at, error_tag
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        judgmentId, input.attempt_id, input.stable_point_id,
+        String(previous?.rubric_version ?? rubric?.rubric_version ?? "rubric-v1"),
+        excerpt, String(previous?.evidence_locator ?? rubric?.evidence_locator ?? ""),
+        input.verdict, input.judge_source, input.revision_type, supersedes ?? null,
+        input.reason_note, clock.now, errorTag,
+      );
+      if (input.verdict === "missed") {
+        scheduled = scheduleNextForMissedPoint(db, {
+          userAlias,
+          examScopeId: String(attempt.exam_scope_id),
+          conceptId: String(attempt.concept_id),
+          familyId: String(attempt.family_id),
+          stablePointId: input.stable_point_id,
+          sourceAttemptId: input.attempt_id,
+          originalSubmittedAt: Number(attempt.submitted_at),
+          judgeSource: Boolean(attempt.is_effective_independent) ? "verified_rubric" : "self_eval",
+          now: clock.now,
+        });
+      }
     }
-  });
-  tx();
 
-  const states = syncMasteryLedger(db, userAlias, clock.now);
-  const updatedState =
-    states.find(
-      (s) =>
-        s.concept_id === String(attempt.concept_id) &&
-        s.stable_point_id === input.stable_point_id,
-    ) ?? null;
-
-  return {
-    ok: true,
-    judgment_id: newJudgmentId,
-    supersedes_judgment_id: prev ? String(prev.judgment_id) : null,
-    scheduled,
-    updatedState,
-  };
+    let states;
+    if (replay) {
+      const { attempts, judgments } = loadEvidenceRecords(db, userAlias);
+      states = recomputeMasteryFromEvents(attempts, judgments, {
+        examDateMs: parseExamDateMs(getAppSettings(db).exam_date), now: clock.now,
+      });
+    } else {
+      states = syncMasteryLedger(db, userAlias, clock.now);
+    }
+    const updatedState = states.find((s) =>
+      s.concept_id === String(attempt.concept_id) && s.stable_point_id === input.stable_point_id) ?? null;
+    return {
+      ok: true,
+      judgment_id: judgmentId,
+      supersedes_judgment_id: supersedes ? String(supersedes) : null,
+      scheduled,
+      updatedState,
+    };
+  }).immediate();
 }
 
 export function resolveAttemptConflict(

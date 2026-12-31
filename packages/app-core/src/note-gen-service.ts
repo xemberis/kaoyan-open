@@ -20,6 +20,7 @@ import {
 } from "@kaoyan-open/byok-client";
 import {
   SUPPORTED_SCHEMA_VERSION,
+  getStoredPackCounts,
   rebuildContentFts,
   syncNoteFts,
 } from "@kaoyan-open/kernel-schema";
@@ -92,42 +93,7 @@ function ensureUserCustomPack(db: Database.Database, now: number) {
 }
 
 function refreshUserCustomPackCounts(db: Database.Database) {
-  const count = (sql: string) =>
-    Number((db.prepare(sql).get(USER_CUSTOM_PACK_ID) as { c: number })?.c ?? 0);
-  const concepts = count("SELECT COUNT(*) AS c FROM concepts WHERE pack_id = ?");
-  const families = count("SELECT COUNT(*) AS c FROM question_families WHERE pack_id = ?");
-  const initialQ = count(
-    "SELECT COUNT(*) AS c FROM question_items WHERE pack_id = ? AND role = 'initial'",
-  );
-  const sealedQ = count(
-    "SELECT COUNT(*) AS c FROM question_items WHERE pack_id = ? AND role = 'sealed_variant'",
-  );
-  const microQ = count(
-    "SELECT COUNT(*) AS c FROM question_items WHERE pack_id = ? AND role = 'micro_check'",
-  );
-  const totalQ = count("SELECT COUNT(*) AS c FROM question_items WHERE pack_id = ?");
-  const rubrics = Number(
-    (
-      db
-        .prepare(
-          `SELECT COUNT(*) AS c FROM rubric_points rp
-           JOIN question_items q ON q.question_id = rp.question_id
-           WHERE q.pack_id = ?`,
-        )
-        .get(USER_CUSTOM_PACK_ID) as { c: number }
-    )?.c ?? 0,
-  );
-
-  const counts = {
-    exam_scopes: 0,
-    concepts,
-    question_families: families,
-    initial_questions: initialQ,
-    sealed_variants: sealedQ,
-    micro_checks: microQ,
-    total_questions: totalQ,
-    rubric_points: rubrics,
-  };
+  const counts = getStoredPackCounts(db, USER_CUSTOM_PACK_ID);
   const checksum = createHash("sha256")
     .update(JSON.stringify(counts))
     .digest("hex");

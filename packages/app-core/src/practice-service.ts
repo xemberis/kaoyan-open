@@ -6,6 +6,7 @@ import {
   isQuestionVisibleToUser,
   listPointReminders,
   listVisibleQuestions,
+  PracticeContentChangedError,
   recordPracticeAttempt,
   saveAttemptDraft,
   upsertPointReminder,
@@ -131,7 +132,8 @@ export function getPracticeSnapshot(
   // Load ONLY visible objective multiple-choice questions sorted in natural textbook chapter order
   const rawObjRows = db
     .prepare(
-      `SELECT q.question_id, q.pack_id, p.title AS pack_title, p.demo_placeholder, q.concept_id, q.stem, q.options_json,
+      `SELECT q.question_id, q.question_version, q.pack_id, p.pack_version, p.title AS pack_title,
+              p.demo_placeholder, q.concept_id, q.stem, q.options_json,
               q.correct_option, q.reference_answer, c.chapter, c.title AS concept_title
        FROM question_items q
        JOIN concepts c ON c.concept_id = q.concept_id
@@ -198,10 +200,10 @@ export function getPracticeSnapshot(
 
   const enabledPackRows = db
     .prepare(
-      "SELECT pack_id, title, demo_placeholder FROM content_packs WHERE enabled = 1 ORDER BY demo_placeholder ASC, pack_id ASC",
+      "SELECT pack_id, pack_version, title, demo_placeholder FROM content_packs WHERE enabled = 1 ORDER BY demo_placeholder ASC, pack_id ASC",
     )
-    .all() as Array<{ pack_id: string; title: string; demo_placeholder: number }>;
-  const packTitleMap = new Map(enabledPackRows.map((p) => [p.pack_id, p.title]));
+    .all() as Array<{ pack_id: string; pack_version: string; title: string; demo_placeholder: number }>;
+  const packMap = new Map(enabledPackRows.map((p) => [p.pack_id, p]));
 
   const latestDraftRow = db
     .prepare(
@@ -230,8 +232,10 @@ export function getPracticeSnapshot(
   const objectiveQuestions = rawObjRows
     .map((r) => ({
       question_id: String(r.question_id),
+      question_version: String(r.question_version),
       pack_id: String(r.pack_id),
-      pack_title: String(r.pack_title ?? packTitleMap.get(String(r.pack_id)) ?? r.pack_id),
+      pack_version: String(r.pack_version),
+      pack_title: String(r.pack_title ?? packMap.get(String(r.pack_id))?.title ?? r.pack_id),
       demo_placeholder: Boolean(r.demo_placeholder),
       concept_id: String(r.concept_id),
       chapter: String(r.chapter),
@@ -257,7 +261,7 @@ export function getPracticeSnapshot(
       return {
         question_id: q.question_id,
         pack_id: q.pack_id,
-        pack_title: meta?.pack_title ?? packTitleMap.get(q.pack_id) ?? q.pack_id,
+        pack_title: meta?.pack_title ?? packMap.get(q.pack_id)?.title ?? q.pack_id,
         demo_placeholder: meta?.demo_placeholder ?? false,
         concept_id: q.concept_id,
         chapter: meta?.chapter ?? "综合章节",
@@ -301,7 +305,7 @@ export function getPracticeSnapshot(
         }
       : null,
     objectiveQuestions,
-    selected,
+    selected: selected ? { ...selected, pack_version: packMap.get(selected.pack_id)?.pack_version } : null,
     rubrics,
     activeSchedule,
     scopeBoundary,
@@ -316,14 +320,15 @@ export function getPracticeSnapshot(
  */
 export function submitObjectiveAnswer(
   db: Database.Database,
-  input: { question_id: string; picked_option: string },
+  input: { question_id: string; picked_option: string; question_version?: string; pack_version?: string },
   userAlias = DEFAULT_USER_ALIAS,
 ) {
   const settings = getAppSettings(db);
   const clock = getEffectiveNow(db);
   const q = db
     .prepare(
-      `SELECT q.question_id, q.concept_id, q.correct_option, q.reference_answer, p.pack_version, p.subject_group
+      `SELECT q.question_id, q.question_version, q.concept_id, q.correct_option, q.reference_answer,
+              q.status, p.enabled, p.pack_version, p.subject_group
        FROM question_items q
        JOIN content_packs p ON p.pack_id = q.pack_id
        WHERE q.question_id = ? AND q.question_type = 'objective'`,
@@ -331,14 +336,29 @@ export function submitObjectiveAnswer(
     .get(input.question_id) as
     | {
         question_id: string;
+        question_version: string;
         concept_id: string;
         correct_option: string;
         reference_answer: string;
         pack_version: string;
         subject_group: string;
+        status: string;
+        enabled: number;
       }
     | undefined;
-  if (!q) return null;
+  if (!q) {
+    if (input.question_version !== undefined || input.pack_version !== undefined) {
+      throw new PracticeContentChangedError();
+    }
+    return null;
+  }
+  if (
+    q.enabled !== 1 || q.status !== "active" ||
+    (input.question_version !== undefined && input.question_version !== q.question_version) ||
+    (input.pack_version !== undefined && input.pack_version !== q.pack_version)
+  ) {
+    throw new PracticeContentChangedError();
+  }
   if (!isQuestionVisibleToUser(db, input.question_id, userAlias, clock.now)) {
     throw new Error("该密封复测题尚未到达开放窗口，禁止提前查看或提交");
   }
@@ -429,6 +449,9 @@ export function submitPracticeAttempt(
   db: Database.Database,
   body: {
     question_id: string;
+    question_version?: string;
+    pack_version?: string;
+    rubric_version?: string;
     attempt_role?: AttemptRole;
     input_mode?: InputMode;
     answer_text: string;
@@ -450,6 +473,9 @@ export function submitPracticeAttempt(
     user_alias: userAlias,
     exam_scope_id: settings.active_exam_scope_id,
     question_id: body.question_id,
+    question_version: body.question_version,
+    pack_version: body.pack_version,
+    rubric_version: body.rubric_version,
     attempt_role: body.attempt_role ?? "initial",
     input_mode: body.input_mode ?? "full_text",
     answer_text: body.answer_text ?? "",
@@ -464,7 +490,9 @@ export function submitPracticeAttempt(
   });
 
   if (!result.idempotent && (body.status ?? "submitted") === "submitted") {
-    deleteAttemptDraft(db, userAlias, body.question_id, body.schedule_id ?? null);
+    if (body.input_mode !== "paper_self_check") {
+      deleteAttemptDraft(db, userAlias, body.question_id, body.schedule_id ?? null);
+    }
     const minutes = Math.max(
       1,
       Math.min(60, Math.round((clock.now - startedAt) / 60_000)),
@@ -493,31 +521,58 @@ export function submitPracticeAttempt(
   return { ok: true, ...result };
 }
 
+interface PracticeJudgmentInput {
+  attempt_id: string;
+  judge_source: "self_eval" | "verified_rubric" | "ocr_fix" | "regrade_override";
+  revision_type?: "initial" | "ocr_fix" | "regrade" | "dispute_resolved" | "errata";
+  force_counts_only?: boolean;
+  points: Array<{
+    stable_point_id: string;
+    verdict: PointVerdict;
+    answer_excerpt?: string;
+    reason_note?: string;
+    error_tag?: ErrorTag | null;
+    personal_reminder?: string;
+  }>;
+}
+
 export function submitPracticeJudgment(
   db: Database.Database,
-  body: {
-    attempt_id: string;
-    judge_source: "self_eval" | "verified_rubric" | "ocr_fix" | "regrade_override";
-    revision_type?: "initial" | "ocr_fix" | "regrade" | "dispute_resolved" | "errata";
-    force_counts_only?: boolean;
-    points: Array<{
-      stable_point_id: string;
-      verdict: PointVerdict;
-      answer_excerpt?: string;
-      reason_note?: string;
-      error_tag?: ErrorTag | null;
-      personal_reminder?: string;
-    }>;
-  },
+  body: PracticeJudgmentInput,
   userAlias = DEFAULT_USER_ALIAS,
+) {
+  return db.transaction(() => applyPracticeJudgment(db, body, userAlias)).immediate();
+}
+
+function applyPracticeJudgment(
+  db: Database.Database,
+  body: PracticeJudgmentInput,
+  userAlias: string,
 ) {
   const clock = getEffectiveNow(db);
   const attempt = db
-    .prepare("SELECT * FROM practice_attempts WHERE attempt_id = ?")
-    .get(body.attempt_id) as Record<string, unknown> | undefined;
+    .prepare(
+      `SELECT a.*, q.question_version AS current_question_version, q.status AS question_status,
+              p.enabled AS pack_enabled, p.pack_version AS current_pack_version
+       FROM practice_attempts a
+       LEFT JOIN content_packs p ON p.pack_id = a.pack_id
+       LEFT JOIN question_items q ON q.question_id = a.question_id AND q.pack_id = a.pack_id
+       WHERE a.attempt_id = ? AND a.user_alias = ?`,
+    )
+    .get(body.attempt_id, userAlias) as Record<string, unknown> | undefined;
 
   if (!attempt) {
     return null;
+  }
+  if (attempt.pack_enabled === 0) {
+    throw new PracticeContentChangedError("该作答的题包已停用，原答已保留。重新启用后可继续核对。");
+  }
+  if (
+    attempt.question_status !== "active" ||
+    attempt.question_version !== attempt.current_question_version ||
+    attempt.pack_version !== attempt.current_pack_version
+  ) {
+    throw new PracticeContentChangedError("该作答的题包或题目已更新，原答已保留。若要按新版量规核对，请重新作答。");
   }
 
   const rubricRows = db
@@ -532,6 +587,8 @@ export function submitPracticeJudgment(
   const judgeSource = body.judge_source || "self_eval";
   const revisionType = body.revision_type || "initial";
   const scheduledList: Array<Record<string, unknown>> = [];
+  const replayedVerdicts = new Map<string, PointVerdict>();
+  let wroteJudgment = false;
 
   const tx = db.transaction(() => {
     const insertJudge = db.prepare(
@@ -542,35 +599,56 @@ export function submitPracticeJudgment(
       ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     );
 
+    const getJudgmentHistory = db.prepare(
+      `SELECT * FROM point_judgments WHERE attempt_id = ? AND stable_point_id = ?
+       ORDER BY created_at DESC, rowid DESC`,
+    );
+    const findPreviousSchedule = db.prepare(
+      `SELECT schedule_id, status, window_start_at, window_end_at, due_at, sealed_question_id, sources_json
+       FROM retest_schedules
+       WHERE source_attempt_id = ? AND user_alias = ? AND stable_point_id = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+    );
+
     for (const p of body.points) {
       const rubric = rubricByPoint.get(p.stable_point_id);
       if (!rubric) continue;
 
-      const prev = db
-        .prepare(
-          `SELECT judgment_id FROM point_judgments
-           WHERE attempt_id = ? AND stable_point_id = ?
-           ORDER BY created_at DESC LIMIT 1`,
-        )
-        .get(body.attempt_id, p.stable_point_id) as { judgment_id: string } | undefined;
+      const history = getJudgmentHistory.all(body.attempt_id, p.stable_point_id) as Array<Record<string, unknown>>;
+      const prev = history[0];
+      // Initial requests can arrive again after an explicit historical revision.
+      // Only a new, explicit revision can deliberately repeat an earlier judgment.
+      const candidates = revisionType === "initial" ? history : history.slice(0, 1);
+      const isReplay = candidates.some((previous) =>
+        previous.rubric_version === rubric.rubric_version &&
+        previous.evidence_locator === rubric.evidence_locator &&
+        previous.verdict === p.verdict &&
+        previous.judge_source === judgeSource &&
+        previous.revision_type === revisionType &&
+        previous.answer_excerpt === (p.answer_excerpt ?? "") &&
+        previous.reason_note === (p.reason_note ?? "") &&
+        previous.error_tag === (p.error_tag ?? null));
+      if (isReplay) replayedVerdicts.set(p.stable_point_id, prev.verdict as PointVerdict);
+      if (!isReplay) {
+        insertJudge.run(
+          `jdg-${randomUUID()}`,
+          body.attempt_id,
+          p.stable_point_id,
+          String(rubric.rubric_version),
+          p.answer_excerpt ?? "",
+          String(rubric.evidence_locator),
+          p.verdict,
+          judgeSource,
+          revisionType,
+          prev?.judgment_id ?? null,
+          p.reason_note ?? "",
+          clock.now,
+          p.error_tag ?? null,
+        );
+        wroteJudgment = true;
+      }
 
-      insertJudge.run(
-        `jdg-${randomUUID()}`,
-        body.attempt_id,
-        p.stable_point_id,
-        String(rubric.rubric_version),
-        p.answer_excerpt ?? "",
-        String(rubric.evidence_locator),
-        p.verdict,
-        judgeSource,
-        revisionType,
-        prev?.judgment_id ?? null,
-        p.reason_note ?? "",
-        clock.now,
-        p.error_tag ?? null,
-      );
-
-      if (p.personal_reminder !== undefined) {
+      if (!isReplay && p.personal_reminder !== undefined) {
         upsertPointReminder(db, {
           user_alias: userAlias,
           stable_point_id: p.stable_point_id,
@@ -584,6 +662,29 @@ export function submitPracticeJudgment(
         p.verdict === "missed" &&
         (judgeSource === "self_eval" || judgeSource === "verified_rubric")
       ) {
+        if (isReplay) {
+          if (prev.verdict !== "missed") continue;
+          const previous = findPreviousSchedule.get(body.attempt_id, userAlias, p.stable_point_id) as
+            | Record<string, unknown>
+            | undefined;
+          if (previous) {
+            const sources: string[] = JSON.parse(String(previous.sources_json || "[]"));
+            const windowStartAt = Number(previous.window_start_at);
+            scheduledList.push({
+              stable_point_id: p.stable_point_id,
+              title: String(rubric.title),
+              scheduleId: previous.schedule_id,
+              source: sources.includes("evidence_retest") ? "evidence_retest" : "self_review",
+              status: previous.status,
+              windowStartAt,
+              windowEndAt: Number(previous.window_end_at),
+              dueAt: Number(previous.due_at),
+              sealedQuestionId: clock.now >= windowStartAt ? previous.sealed_question_id : null,
+              deduplicated: true,
+            });
+          }
+          continue;
+        }
         const effectiveMode =
           judgeSource === "verified_rubric" &&
           Boolean(attempt.is_effective_independent)
@@ -611,10 +712,17 @@ export function submitPracticeJudgment(
   });
   tx();
 
-  const ledgerStates = syncMasteryLedger(db, userAlias, clock.now);
+  const ledgerCount = wroteJudgment
+    ? syncMasteryLedger(db, userAlias, clock.now).length
+    : (db.prepare("SELECT COUNT(*) AS count FROM mastery_ledger WHERE user_alias = ?")
+      .get(userAlias) as { count: number }).count;
 
+  const effectivePoints = body.points.map((p) => ({
+    ...p,
+    verdict: replayedVerdicts.get(p.stable_point_id) ?? p.verdict,
+  }));
   const summary = summarizePointJudgments(
-    body.points.map((p) => {
+    effectivePoints.map((p) => {
       const r = rubricByPoint.get(p.stable_point_id);
       return {
         stable_point_id: p.stable_point_id,
@@ -625,7 +733,7 @@ export function submitPracticeJudgment(
     { forceCountsOnly: Boolean(body.force_counts_only) },
   );
 
-  const remediations = body.points
+  const remediations = effectivePoints
     .filter((p) => p.verdict === "missed" || p.verdict === "pending")
     .map((p) => {
       const r = rubricByPoint.get(p.stable_point_id);
@@ -645,6 +753,6 @@ export function submitPracticeJudgment(
     summary,
     remediations,
     scheduled: scheduledList,
-    ledgerCount: ledgerStates.length,
+    ledgerCount,
   };
 }

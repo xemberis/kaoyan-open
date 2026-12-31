@@ -90,6 +90,20 @@ export interface OptionalVocabPackSummary {
 
 export type VocabRating = "again" | "hard" | "good" | "easy";
 
+export class VocabProgressConflictError extends Error {
+  constructor() {
+    super("词条编号已归属其他英语词包，现有学习进度已保留。");
+    this.name = "VocabProgressConflictError";
+  }
+}
+
+export class VocabCardChangedError extends Error {
+  constructor() {
+    super("词卡已更新，请刷新后重新查看并评分。");
+    this.name = "VocabCardChangedError";
+  }
+}
+
 export function validateOptionalVocabPackDir(packDir: string): {
   manifest: OptionalVocabPackManifest;
   rightsAudit: OptionalVocabRightsAudit;
@@ -202,6 +216,14 @@ export function mountOptionalVocabPack(
   const now = Date.now();
 
   const tx = db.transaction(() => {
+    const incomingIds = new Set(words.map((word) => word.word_id));
+    const occupied = db.prepare(
+      `SELECT word_id FROM vocab_words WHERE pack_id <> ?
+       UNION SELECT word_id FROM vocab_progress WHERE pack_id <> ?`,
+    ).pluck().all(manifest.pack_id, manifest.pack_id) as string[];
+    if (occupied.some((wordId) => incomingIds.has(wordId))) {
+      throw new VocabProgressConflictError();
+    }
     db.prepare(
       `INSERT OR REPLACE INTO vocab_packs (
         pack_id, pack_version, schema_version, title, license,
@@ -246,7 +268,7 @@ export function mountOptionalVocabPack(
       );
     });
   });
-  tx();
+  tx.immediate();
 
   return {
     ok: true,
@@ -365,40 +387,24 @@ export function getVocabSnapshot(
         .get(activePack.pack_id) as { c: number }
     )?.c ?? 0,
   );
-  const studiedWords = Number(
-    (
-      db
-        .prepare("SELECT COUNT(*) AS c FROM vocab_progress WHERE user_alias = ? AND pack_id = ?")
-        .get(userAlias, activePack.pack_id) as { c: number }
-    )?.c ?? 0,
-  );
-  const masteredWords = Number(
-    (
-      db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM vocab_progress WHERE user_alias = ? AND pack_id = ? AND stability >= 7 AND reps >= 2",
-        )
-        .get(userAlias, activePack.pack_id) as { c: number }
-    )?.c ?? 0,
-  );
-  const dueWords = Number(
-    (
-      db
-        .prepare(
-          "SELECT COUNT(*) AS c FROM vocab_progress WHERE user_alias = ? AND pack_id = ? AND due_at <= ?",
-        )
-        .get(userAlias, activePack.pack_id, clock.now) as { c: number }
-    )?.c ?? 0,
-  );
+  const { studiedWords, masteredWords, dueWords } = db.prepare(
+    `SELECT COUNT(*) AS studiedWords,
+            COUNT(CASE WHEN p.stability >= 7 AND p.reps >= 2 THEN 1 END) AS masteredWords,
+            COUNT(CASE WHEN p.due_at <= ? THEN 1 END) AS dueWords
+     FROM vocab_progress p JOIN vocab_words w ON w.word_id = p.word_id AND w.pack_id = p.pack_id
+     WHERE p.user_alias = ? AND p.pack_id = ?`,
+  ).get(clock.now, userAlias, activePack.pack_id) as { studiedWords: number; masteredWords: number; dueWords: number };
 
   // Build independent daily flashcard queue capped strictly at remainingToday
   const queueRows: Array<Record<string, unknown>> = [];
   if (remainingToday > 0) {
     const dueRows = db
       .prepare(
-        `SELECT w.*, p.reps, p.lapses, p.stability, p.due_at, p.last_rating
+        `SELECT w.*, v.pack_version, v.checksum_sha256 AS pack_checksum,
+                p.reps, p.lapses, p.stability, p.due_at, p.last_rating
          FROM vocab_words w
-         JOIN vocab_progress p ON p.word_id = w.word_id AND p.user_alias = ?
+         JOIN vocab_packs v ON v.pack_id = w.pack_id
+         JOIN vocab_progress p ON p.word_id = w.word_id AND p.pack_id = w.pack_id AND p.user_alias = ?
          WHERE w.pack_id = ? AND p.due_at <= ?
          ORDER BY p.due_at ASC
          LIMIT ?`,
@@ -410,9 +416,11 @@ export function getVocabSnapshot(
     if (newSlots > 0) {
       const newRows = db
         .prepare(
-          `SELECT w.*, 0 AS reps, 0 AS lapses, 0 AS stability, NULL AS due_at, NULL AS last_rating
+          `SELECT w.*, v.pack_version, v.checksum_sha256 AS pack_checksum,
+                  0 AS reps, 0 AS lapses, 0 AS stability, NULL AS due_at, NULL AS last_rating
            FROM vocab_words w
-           LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.user_alias = ?
+           JOIN vocab_packs v ON v.pack_id = w.pack_id
+           LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.pack_id = w.pack_id AND p.user_alias = ?
            WHERE w.pack_id = ? AND p.word_id IS NULL
            ORDER BY w.syllabus_covered DESC, w.frequency DESC, w.order_index ASC
            LIMIT ?`,
@@ -452,7 +460,7 @@ export function getVocabSnapshot(
         .prepare(
           `SELECT COUNT(*) AS c
            FROM vocab_words w
-           LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.user_alias = ?
+           LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.pack_id = w.pack_id AND p.user_alias = ?
            WHERE ${whereSql}`,
         )
         .get(userAlias, ...params) as { c: number }
@@ -464,7 +472,7 @@ export function getVocabSnapshot(
       `SELECT w.*, COALESCE(p.reps, 0) AS reps, COALESCE(p.lapses, 0) AS lapses,
               COALESCE(p.stability, 0) AS stability, p.due_at, p.last_rating
        FROM vocab_words w
-       LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.user_alias = ?
+       LEFT JOIN vocab_progress p ON p.word_id = w.word_id AND p.pack_id = w.pack_id AND p.user_alias = ?
        WHERE ${whereSql}
        ORDER BY w.syllabus_covered DESC, w.frequency DESC, w.order_index ASC
        LIMIT ?`,
@@ -485,7 +493,11 @@ export function getVocabSnapshot(
     optionalPacks,
     activePack,
     rightsAudit,
-    queue: queueRows.map(formatWordRow),
+    queue: queueRows.map((row) => ({
+      ...formatWordRow(row),
+      pack_version: String(row.pack_version),
+      pack_checksum: String(row.pack_checksum),
+    })),
     browseItems: browseRows.map(formatWordRow),
     browseTotal,
   };
@@ -495,33 +507,39 @@ export function getVocabSnapshot(
  * Submit one English vocabulary flashcard review.
  * STRICT ISOLATION: updates ONLY vocab_progress and logs a weak stage_event ('vocab_card_review').
  * NEVER touches practice_attempts, point_judgments, mastery_ledger, or retest_schedules!
+ * Trusted internal callers may omit the displayed-card identity. HTTP callers must supply it.
  */
 export function submitVocabReview(
   db: Database.Database,
-  input: { word_id: string; rating: VocabRating },
+  input: { word_id: string; rating: VocabRating; pack_id?: string; pack_version?: string; pack_checksum?: string },
   userAlias = DEFAULT_USER_ALIAS,
 ) {
   const settings = getAppSettings(db);
   const clock = getEffectiveNow(db);
+  const hasCardIdentity = input.pack_id !== undefined || input.pack_version !== undefined || input.pack_checksum !== undefined;
 
   const wordRow = db
     .prepare(
-      `SELECT w.word_id, w.pack_id, w.word, p.pack_version
+      `SELECT w.word_id, w.pack_id, w.word, p.pack_version, p.checksum_sha256 AS pack_checksum
        FROM vocab_words w
        JOIN vocab_packs p ON p.pack_id = w.pack_id
        WHERE w.word_id = ? AND p.enabled = 1`,
     )
     .get(input.word_id) as
-    | { word_id: string; pack_id: string; word: string; pack_version: string }
+    | { word_id: string; pack_id: string; word: string; pack_version: string; pack_checksum: string }
     | undefined;
 
+  if (hasCardIdentity && (!wordRow || input.pack_id !== wordRow.pack_id ||
+      input.pack_version !== wordRow.pack_version || input.pack_checksum !== wordRow.pack_checksum)) {
+    throw new VocabCardChangedError();
+  }
   if (!wordRow) {
     return null;
   }
 
   const prev = db
-    .prepare("SELECT * FROM vocab_progress WHERE user_alias = ? AND word_id = ?")
-    .get(userAlias, input.word_id) as
+    .prepare("SELECT * FROM vocab_progress WHERE user_alias = ? AND word_id = ? AND pack_id = ?")
+    .get(userAlias, input.word_id, wordRow.pack_id) as
     | {
         stability: number;
         difficulty: number;
@@ -565,6 +583,19 @@ export function submitVocabReview(
   const todayStr = localStudyDayFromMs(clock.now);
 
   const tx = db.transaction(() => {
+    const stillCurrent = db.prepare(
+      `SELECT 1 FROM vocab_words w JOIN vocab_packs p ON p.pack_id = w.pack_id
+       WHERE w.word_id = ? AND w.pack_id = ? AND p.pack_version = ? AND p.checksum_sha256 = ? AND p.enabled = 1`,
+    ).get(wordRow.word_id, wordRow.pack_id, wordRow.pack_version, wordRow.pack_checksum);
+    if (!stillCurrent) {
+      if (hasCardIdentity) throw new VocabCardChangedError();
+      return false;
+    }
+    const otherPackProgress = db.prepare(
+      "SELECT 1 FROM vocab_progress WHERE word_id = ? AND pack_id <> ? LIMIT 1",
+    ).get(wordRow.word_id, wordRow.pack_id);
+    if (otherPackProgress) throw new VocabProgressConflictError();
+
     const recentToday = db
       .prepare(
         `SELECT created_at FROM stage_events
@@ -614,8 +645,9 @@ export function submitVocabReview(
       wordRow.pack_version,
       clock.now,
     );
+    return true;
   });
-  tx();
+  if (!tx.immediate()) return null;
 
   return {
     ok: true,

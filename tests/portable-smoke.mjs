@@ -3,46 +3,113 @@ import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
+import { getLocalInstanceId } from "../scripts/local-instance.mjs";
 
 const repoRoot = process.cwd();
 const portableSrc = path.join(repoRoot, "dist-portable", "kaoyan-open-portable-win64");
+const buildIdPath = path.join("apps", "web", ".next", "BUILD_ID");
+const nodeBinName = process.platform === "win32" ? "node.exe" : "node";
+const protectedNames = new Set(["data-local", "data-private", "exports", "backups", "logs"]);
 
-if (!fs.existsSync(portableSrc)) {
-  console.error(
-    `[portable-smoke] 未找到便携包产物目录: ${portableSrc}\n请先运行 npm.cmd run package:portable`,
-  );
+function listPortableEntries(source, relative = "") {
+  const entries = fs.readdirSync(path.join(source, relative), { withFileTypes: true });
+  const paths = [];
+  for (const entry of entries) {
+    const name = entry.name.toLowerCase();
+    assert.ok(!protectedNames.has(name) && !/^\.env(?:\.|$)/.test(name),
+      "便携包已使用或含本地文件，请用全新打包目录执行 smoke。");
+    assert.ok(entry.isFile() || entry.isDirectory(), "便携包包含链接或特殊文件，拒绝复制。");
+    const child = path.join(relative, entry.name);
+    paths.push({ child, directory: entry.isDirectory() });
+    if (entry.isDirectory()) paths.push(...listPortableEntries(source, child));
+  }
+  return paths;
+}
+
+function verifyBuild(source, buildId, pkg) {
+  const manifest = JSON.parse(fs.readFileSync(path.join(source, "PORTABLE_MANIFEST.json"), "utf8"));
+  assert.ok(manifest?.portable === true && manifest.name === pkg.name && manifest.version === pkg.version &&
+    manifest.platform === process.platform && manifest.arch === process.arch, "便携清单与当前仓库或运行平台不符。");
+  assert.ok(buildId && manifest.buildId === buildId &&
+    fs.readFileSync(path.join(source, "app", buildIdPath), "utf8").trim() === buildId, "便携包构建号与当前构建不符。请重新打包。");
+}
+
+function verifySmokeInputs(entries) {
+  const files = new Set(entries.filter(({ directory }) => !directory).map(({ child }) => child));
+  const required = [
+    path.join("runtime", nodeBinName),
+    path.join("runtime", "NODE-LICENSE.txt"),
+    "THIRD-PARTY-NOTICES.txt",
+    "PORTABLE_SHA256SUMS.txt",
+    path.join("app", "apps", "web", "server.js"),
+    ...["portable-wait.mjs", "portable-self-check.mjs", "local-instance.mjs", "pack-checksum.mjs"]
+      .map((script) => path.join("scripts", script)),
+  ];
+  if (process.platform === "win32") required.push("stop.bat", path.join("scripts", "portable-launch.mjs"));
+  assert.ok(required.every((file) => files.has(file)), "便携包缺少执行烟测所需的运行文件或校验清单。");
+}
+
+let files;
+let buildId;
+let pkg;
+let sourceRoot;
+try {
+  for (const dir of [path.dirname(portableSrc), portableSrc]) {
+    assert.ok(fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory(),
+      "未找到普通便携包产物目录，请先运行 npm.cmd run package:portable。");
+  }
+  sourceRoot = fs.realpathSync(portableSrc);
+  files = listPortableEntries(sourceRoot);
+  verifySmokeInputs(files);
+  pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "package.json"), "utf8"));
+  buildId = fs.readFileSync(path.join(repoRoot, buildIdPath), "utf8").trim();
+  verifyBuild(sourceRoot, buildId, pkg);
+} catch (error) {
+  console.error("[portable-smoke] 输入检查失败，请使用本次打包的完整目录。", error.message);
   process.exit(1);
 }
 
-const tmpDir = path.join(repoRoot, "tmp-test", `portable-smoke-${crypto.randomBytes(4).toString("hex")}`);
-fs.mkdirSync(tmpDir, { recursive: true });
+const tempRoot = fs.realpathSync(os.tmpdir());
+const tmpDir = fs.mkdtempSync(path.join(tempRoot, "kaoyan-portable-smoke-"));
 
-function copyDir(src, dst) {
-  fs.mkdirSync(dst, { recursive: true });
-  for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, ent.name);
-    const d = path.join(dst, ent.name);
-    if (ent.isDirectory()) copyDir(s, d);
-    else fs.copyFileSync(s, d);
+function copyPortableEntries() {
+  assert.ok(fs.lstatSync(portableSrc).isDirectory() && fs.realpathSync(portableSrc) === sourceRoot,
+    "便携包复制来源在检查后发生变化。");
+  for (const { child, directory } of files) {
+    const source = path.join(sourceRoot, child);
+    const destination = path.join(tmpDir, child);
+    const type = fs.lstatSync(source);
+    assert.ok(fs.realpathSync(source) === source && (directory ? type.isDirectory() : type.isFile()),
+      "便携包复制来源在检查后发生变化。");
+    if (directory) fs.mkdirSync(destination);
+    else fs.copyFileSync(source, destination);
   }
 }
 
 async function waitHealthy(url, timeoutMs = 30_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    let health;
     try {
       const r = await fetch(url, { signal: AbortSignal.timeout(1500) });
-      if (r.ok) return await r.json();
+      if (r.ok) health = await r.json();
     } catch {
       // retry
+    }
+    if (health !== undefined) {
+      assert.equal(health?.app, "kaoyan-open", "就绪响应不是开源版学习引擎。");
+      assert.equal(health.buildId, buildId, "就绪响应来自其他构建。");
+      const instanceId = getLocalInstanceId(tmpDir);
+      assert.ok(instanceId && health.instanceId === instanceId, "就绪响应来自其他安装目录或数据库。");
+      return health;
     }
     await new Promise((r) => setTimeout(r, 250));
   }
   throw new Error(`Timeout waiting for portable server: ${url}`);
 }
 
-const nodeBinName = process.platform === "win32" ? "node.exe" : "node";
 const bundledNode = path.join(tmpDir, "runtime", nodeBinName);
 const port = 38100 + crypto.randomInt(800);
 const baseUrl = `http://127.0.0.1:${port}`;
@@ -50,8 +117,8 @@ const baseUrl = `http://127.0.0.1:${port}`;
 // Stripped environment with empty PATH so system Node is completely unreachable!
 const isolatedEnv = {
   SystemRoot: process.env.SystemRoot || "C:\\Windows",
-  TEMP: process.env.TEMP || tmpDir,
-  TMP: process.env.TMP || tmpDir,
+  TEMP: tmpDir,
+  TMP: tmpDir,
   PATH: "",
   NODE_ENV: "production",
   HOSTNAME: "127.0.0.1",
@@ -65,7 +132,8 @@ let serverLogs = "";
 
 try {
   console.log("[portable-smoke] 1/4 复制便携包至隔离临时目录（模拟脱离源码仓）...");
-  copyDir(portableSrc, tmpDir);
+  copyPortableEntries();
+  verifyBuild(tmpDir, buildId, pkg);
   assert.ok(fs.existsSync(bundledNode), "Bundled node.exe must exist");
   assert.ok(fs.existsSync(path.join(tmpDir, "runtime", "NODE-LICENSE.txt")), "Node.js LICENSE must be shipped");
   const noticesPath = path.join(tmpDir, "THIRD-PARTY-NOTICES.txt");
@@ -228,5 +296,8 @@ try {
     server.kill("SIGTERM");
     await new Promise((r) => setTimeout(r, 400));
   }
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  const cleanupRoot = fs.realpathSync(tmpDir);
+  assert.ok(cleanupRoot === tmpDir && path.dirname(cleanupRoot) === tempRoot,
+    "临时目录已变动，停止清理。");
+  fs.rmSync(cleanupRoot, { recursive: true, force: true });
 }

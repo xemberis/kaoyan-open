@@ -1,17 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-
-function stableStringify(value) {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(stableStringify).join(",") + "]";
-  const keys = Object.keys(value).sort();
-  return (
-    "{" +
-    keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(",") +
-    "}"
-  );
-}
+import { computePackChecksum, stableStringify } from "../packages/kernel-schema/src/pack-checksum.js";
 
 const repoRoot = process.cwd();
 const packsDir = path.join(repoRoot, "content-packs");
@@ -44,20 +34,7 @@ if (fs.existsSync(packsDir)) {
       rubric_points: rubrics.length,
     };
 
-    const { checksum_sha256: _old, ...manifestNoHash } = manifest;
-    const hash = createHash("sha256")
-      .update(
-        stableStringify({
-          manifest: manifestNoHash,
-          examScopes,
-          concepts,
-          questions,
-          rubrics,
-        }),
-        "utf8",
-      )
-      .digest("hex");
-
+    const hash = computePackChecksum({ manifest, examScopes, concepts, questions, rubrics });
     manifest.checksum_sha256 = hash;
     fs.writeFileSync(mPath, JSON.stringify(manifest, null, 2) + "\n", "utf8");
     console.log(`[checksums] Updated ${ent.name}/manifest.json -> ${hash.slice(0, 16)}...`);

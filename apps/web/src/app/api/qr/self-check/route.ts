@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { QrSelfCheckInputSchema } from "@kaoyan-open/kernel-schema";
+import { ConflictError, PracticeContentChangedError, QrSelfCheckInputSchema } from "@kaoyan-open/kernel-schema";
 import { getDb, submitQrPaperSelfCheck } from "@kaoyan-open/app-core";
 import { guardWriteRequest } from "@/server/http";
 
@@ -15,7 +15,7 @@ export async function POST(request: Request) {
   } catch (err) {
     return NextResponse.json(
       { ok: false, error: err instanceof Error ? err.message : "纸笔自核记录失败" },
-      { status: 400 },
+      { status: err instanceof PracticeContentChangedError || err instanceof ConflictError ? 409 : 400 },
     );
   }
 }

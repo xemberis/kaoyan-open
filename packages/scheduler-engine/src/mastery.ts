@@ -46,7 +46,7 @@ export function applyExamRampUp(
   const safetyBufferDays = Math.max(2, Math.min(7, Math.round(daysToExam * 0.15)));
   const latestAllowed = examDateMs - safetyBufferDays * DAY_MS;
   if (dueAt > latestAllowed) {
-    return Math.max(now + DAY_MS, latestAllowed);
+    return Math.min(dueAt, examDateMs - 1, Math.max(now + DAY_MS, latestAllowed));
   }
   return dueAt;
 }

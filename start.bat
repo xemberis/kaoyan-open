@@ -15,13 +15,18 @@ echo.
 node scripts\wait-ready.mjs "%URL%/api/health" 1200 --match-build >nul 2>&1
 if "%errorlevel%"=="0" goto :open_browser
 if "%errorlevel%"=="3" (
-  echo  [ERROR] Port %PORT% is occupied by another application. Set PORT=3121 and retry.
+  echo  [ERROR] Cannot verify the installation and data selection on port %PORT%. Set PORT=3121 and retry.
+  goto :failed
+)
+if "%errorlevel%"=="4" (
+  echo  [ERROR] An older service does not report its instance. Set PORT=3121 or stop it from its original folder.
   goto :failed
 )
 if "%errorlevel%"=="2" (
-  echo  Detected updated build, restarting local server...
-  call stop.bat >nul 2>&1
+  echo  [ERROR] This installation is running an earlier build. Stop the old service manually or set PORT=3121.
+  goto :failed
 )
+if not "%errorlevel%"=="1" goto :failed
 if not exist "apps\web\.next\BUILD_ID" call npm.cmd run build
 if not exist "apps\web\.next\BUILD_ID" goto :failed
 echo  Starting local server on 127.0.0.1:%PORT% ...

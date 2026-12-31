@@ -62,6 +62,7 @@ interface QuestionSummary {
 
 interface SelectedQuestion extends QuestionSummary {
   reference_answer: string;
+  pack_version?: string;
 }
 
 interface RubricPoint {
@@ -89,7 +90,9 @@ interface DraftData {
 
 interface ObjectiveQuestionItem {
   question_id: string;
+  question_version: string;
   pack_id: string;
+  pack_version: string;
   pack_title?: string;
   concept_id: string;
   chapter: string;
@@ -318,6 +321,7 @@ export function PracticeClient({
   const [objWrongOnly, setObjWrongOnly] = useState(false);
   const [objIdx, setObjIdx] = useState(0);
   const [objAnswers, setObjAnswers] = useState<Record<string, { picked: string; correct: boolean; explanation: string }>>({});
+  const objectiveRequests = useRef(new Set<string>());
   const [objEliminated, setObjEliminated] = useState<Record<string, string[]>>({});
   const [savedObjNotes, setSavedObjNotes] = useState<Record<string, boolean>>({});
   const [selected, setSelected] = useState<SelectedQuestion | null>(initialData.selected ?? null);
@@ -446,11 +450,12 @@ export function PracticeClient({
       answerText.trim().length > 0 ||
       highlights.length > 0 ||
       strikethroughs.length > 0;
-    if (!hasContent) return;
+    if (!hasContent && !hintUsed && !seenBefore) return;
 
     const timer = setTimeout(() => {
       void fetch("/api/practice/draft", {
         method: "PUT",
+        keepalive: !hasContent,
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question_id: selected.question_id,
@@ -468,7 +473,7 @@ export function PracticeClient({
           if (d?.draft?.updated_at) setDraftSavedAt(d.draft.updated_at);
         })
         .catch(() => {});
-    }, 400);
+    }, hasContent ? 400 : 0);
     return () => clearTimeout(timer);
   }, [
     selected,
@@ -525,29 +530,46 @@ export function PracticeClient({
 
   const answerObjective = useCallback(
     async (q: ObjectiveQuestionItem, letter: string) => {
+      const pending = objectiveRequests.current;
+      if (pending.has(q.question_id)) return;
+      pending.add(q.question_id);
       const normPicked = letter.trim().toUpperCase().slice(0, 1);
-      const normCorrect = q.correct_option.trim().toUpperCase().slice(0, 1);
-      const correct = normPicked === normCorrect;
-      setObjAnswers((prev) => ({
-        ...prev,
-        [q.question_id]: { picked: normPicked, correct, explanation: q.reference_answer },
-      }));
-      if (!correct) {
-        setObjectiveQuestions((prev) =>
-          prev.map((item) =>
-            item.question_id === q.question_id
-              ? { ...item, wrong_count: item.wrong_count + 1 }
-              : item,
-          ),
-        );
+      try {
+        const res = await fetch("/api/practice/objective", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            question_id: q.question_id,
+            question_version: q.question_version,
+            pack_version: q.pack_version,
+            picked_option: normPicked,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          toast.show(data.error || "提交选择题失败，请重试");
+          return;
+        }
+        setObjAnswers((prev) => ({
+          ...prev,
+          [q.question_id]: { picked: data.picked_option, correct: data.correct, explanation: data.explanation },
+        }));
+        if (!data.correct) {
+          setObjectiveQuestions((prev) =>
+            prev.map((item) =>
+              item.question_id === q.question_id
+                ? { ...item, wrong_count: item.wrong_count + 1 }
+                : item,
+            ),
+          );
+        }
+      } catch {
+        toast.show("提交选择题失败，请重试");
+      } finally {
+        pending.delete(q.question_id);
       }
-      await fetch("/api/practice/objective", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question_id: q.question_id, picked_option: normPicked }),
-      }).catch(() => {});
     },
-    [],
+    [toast],
   );
 
   const saveObjectiveWrongNote = useCallback(
@@ -732,6 +754,9 @@ export function PracticeClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question_id: selected.question_id,
+          question_version: selected.question_version,
+          pack_version: selected.pack_version,
+          rubric_version: selected.rubric_version,
           attempt_role: activeSchedule ? "retest" : "initial",
           input_mode: inputMode,
           answer_text: answerText,
@@ -745,7 +770,7 @@ export function PracticeClient({
         }),
       });
       const data = await res.json();
-      if (res.status === 409) {
+      if (res.status === 409 && data.conflict) {
         setConflictInfo(data.error || "同一份草稿出现了不同版本，两份都已保留。");
         return;
       }
@@ -842,6 +867,9 @@ export function PracticeClient({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           question_id: selected.question_id,
+          question_version: selected.question_version,
+          pack_version: selected.pack_version,
+          rubric_version: selected.rubric_version,
           attempt_role: "assisted_append",
           input_mode: "full_text",
           answer_text: appendText.trim(),

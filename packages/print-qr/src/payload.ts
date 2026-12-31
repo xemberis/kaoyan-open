@@ -366,6 +366,22 @@ export function resolveBatchQrLocally(
     };
   }
 
+  // KYOPEN1B records the first question's rubric. Later questions can use other rubrics.
+  const first = questionsIndex.find(
+    (q) => q.pack_id === parsed.packId && q.question_id === parsed.questionIds[0],
+  );
+  if (first && (first.role !== "sealed_variant" || first.unlocked) &&
+      first.rubric_version !== parsed.rubricVersion) {
+    return {
+      status: "version_mismatch",
+      message: "卷面首题的采分规则版本与本机不同，请从本地列表核对当前版本。",
+      payload: parsed,
+      questions: [],
+      blockedSealedCount: 0,
+      fallbackRequired: true,
+    };
+  }
+
   const resolved: BatchQrResolveResult["questions"] = [];
   const missingQuestionIds: string[] = [];
   let blockedSealedCount = 0;
@@ -553,6 +569,16 @@ export function resolveQrLocally(
       payload: parsed,
       question: null,
       fallbackRequired: false,
+    };
+  }
+
+  if (item.rubric_version !== parsed.rubricVersion) {
+    return {
+      status: "version_mismatch",
+      message: "这张卷面的采分规则版本与本机不同，请从本地列表核对当前版本。",
+      payload: parsed,
+      question: null,
+      fallbackRequired: true,
     };
   }
 

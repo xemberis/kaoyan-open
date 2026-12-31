@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import test from "node:test";
 import {
+  computePackChecksum,
   ConflictError,
+  importContentPackFromBundle,
+  loadPackBundleFromDir,
   SettingsPatchSchema,
   openDatabase,
   scanAndImportContentPacks,
@@ -21,6 +24,7 @@ import {
   getReviewSnapshot,
   getStudySnapshot,
   getTodaySnapshot,
+  handlePackAction,
   resolveAttemptConflict,
   resolvePendingJudgment,
   resolveQrPayload,
@@ -33,6 +37,7 @@ import {
   updateAppSettings,
   upsertUserNote,
 } from "@kaoyan-open/app-core";
+import { DAY_MS } from "@kaoyan-open/scheduler-engine";
 import { verifyLocalOrigin } from "../apps/web/src/server/http";
 
 process.env.KAOYAN_OPEN_TEST_MODE = "1";
@@ -176,6 +181,416 @@ test("deload reschedule + undo_reschedule restores due dates, and 409 conflict r
     const resolved = resolveAttemptConflict(db, { conflict_id: conflictId, choice: "adopt_incoming" });
     assert.equal(resolved?.ok, true);
     assert.equal(resolved?.resolved_choice, "adopt_incoming");
+  } finally {
+    db.close();
+  }
+});
+
+test("repeat deload preserves the first undo baseline and only reschedules overdue reviews", (t) => {
+  const now = Date.parse("2028-11-12T15:55:00Z");
+  const clock = t.mock.method(Date, "now", () => now);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const addReview = (question: string, point: string) => {
+      const attempt = submitPracticeAttempt(db, {
+        question_id: question, answer_text: "合成自评", submission_id: randomUUID(),
+      });
+      submitPracticeJudgment(db, {
+        attempt_id: attempt.attempt_id,
+        judge_source: "self_eval",
+        points: [{ stable_point_id: point, verdict: "missed" }],
+      });
+    };
+    addReview("Q-REL-01", "pt.ctt.assumptions");
+    clock.mock.mockImplementation(() => now + 7 * DAY_MS);
+    addReview("Q-REL-03", "pt.retest.pairing");
+    const dueDates = () => db.prepare(
+      "SELECT due_at FROM retest_schedules ORDER BY created_at",
+    ).all().map((row) => (row as { due_at: number }).due_at);
+    assert.equal(dueDates().length, 2);
+    const initial = dueDates();
+    executeDeloadAction(db, "top_two");
+    executeDeloadAction(db, "top_two");
+    assert.equal(executeDeloadAction(db, "reschedule").ok, true);
+    const once = dueDates();
+    clock.mock.mockImplementation(() => now + 7 * DAY_MS + 60_000);
+    assert.equal(executeDeloadAction(db, "reschedule").ok, true);
+    const twice = dueDates();
+    const undo = executeDeloadAction(db, "undo_reschedule");
+    const state = {
+      futureStayed: initial[1] === once[1],
+      retriedDates: twice,
+      restoredDates: dueDates(),
+      originalLimit: undo.settings.deload_max_items,
+      originalPause: undo.settings.pause_new_questions,
+    };
+    assert.deepEqual(state, {
+      futureStayed: true, retriedDates: once, restoredDates: initial,
+      originalLimit: null, originalPause: false,
+    });
+    assert.ok(once[0] > now + 7 * DAY_MS);
+    assert.equal(executeDeloadAction(db, "undo_reschedule").ok, false);
+  } finally {
+    db.close();
+  }
+});
+
+test("exam ramp-up includes a near-due review before the Beijing exam date only", (t) => {
+  const exam = Date.parse("2028-12-23T08:30:00+08:00");
+  const clock = t.mock.method(Date, "now", () => exam - 1);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    updateAppSettings(db, { exam_date: "2028-12-23", pause_new_questions: true });
+    db.prepare(`INSERT INTO mastery_ledger (
+      user_alias, exam_scope_id, concept_id, stable_point_id, knowledge_version,
+      effective_n, fsrs_due_at, updated_at
+    ) VALUES ('local-learner', 'scope-312-2028-generic', 'rel.retest',
+      'pt.retest.pairing', '0.1.0', 1, ?, ?)`).run(exam + DAY_MS, exam - 1);
+    assert.equal(getTodaySnapshot(db).queue.tasks[0]?.question_id, "Q-REL-03");
+    clock.mock.mockImplementation(() => exam);
+    assert.equal(getTodaySnapshot(db).queue.tasks.length, 0);
+  } finally {
+    db.close();
+  }
+});
+
+test("a judgment inside the last 24 hours persists its pulled review before the exam", (t) => {
+  const exam = Date.parse("2028-12-23T08:30:00+08:00");
+  t.mock.method(Date, "now", () => exam - DAY_MS / 2);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    updateAppSettings(db, { exam_date: "2028-12-23", pause_new_questions: true });
+    const attempt = submitPracticeAttempt(db, {
+      question_id: "Q-REL-03", answer_text: "合成闭卷答案", submission_id: randomUUID(),
+    });
+    submitPracticeJudgment(db, {
+      attempt_id: attempt.attempt_id, judge_source: "verified_rubric",
+      points: [{ stable_point_id: "pt.retest.pairing", verdict: "hit" }],
+    });
+    const due = db.prepare("SELECT fsrs_due_at FROM mastery_ledger WHERE stable_point_id = ?")
+      .get("pt.retest.pairing") as { fsrs_due_at: number };
+    assert.ok(due.fsrs_due_at < exam, `stored review due: ${new Date(due.fsrs_due_at).toISOString()}`);
+    assert.equal(getTodaySnapshot(db).queue.tasks[0]?.question_id, "Q-REL-03");
+  } finally {
+    db.close();
+  }
+});
+
+test("undo leaves a review that was subsequently upgraded to a sealed retest intact", (t) => {
+  const now = Date.parse("2028-11-12T15:55:00Z");
+  const clock = t.mock.method(Date, "now", () => now);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const attempt = submitPracticeAttempt(db, {
+      question_id: "Q-REL-03", answer_text: "合成闭卷答案", submission_id: randomUUID(),
+    });
+    const judge = (source: "self_eval" | "verified_rubric") => submitPracticeJudgment(db, {
+      attempt_id: attempt.attempt_id, judge_source: source,
+      points: [{ stable_point_id: "pt.retest.pairing", verdict: "missed" }],
+    });
+    judge("self_eval");
+    clock.mock.mockImplementation(() => now + 8 * DAY_MS);
+    const deload = executeDeloadAction(db, "reschedule");
+    assert.equal(deload.rescheduledCount, 1);
+    judge("verified_rubric");
+    const schedule = db.prepare(
+      "SELECT sealed_question_id, window_start_at, window_end_at, due_at FROM retest_schedules",
+    );
+    const upgraded = schedule.get() as { sealed_question_id: string; window_start_at: number };
+    assert.ok(upgraded.sealed_question_id);
+    assert.equal(upgraded.window_start_at, now + 6 * DAY_MS);
+    const undo = executeDeloadAction(db, "undo_reschedule");
+    assert.equal(undo.restoredCount, 0);
+    assert.deepEqual(schedule.get(), upgraded);
+  } finally {
+    db.close();
+  }
+});
+
+test("the sealed retest closes exactly at 240h and a successful opening-edge retry is idempotent", (t) => {
+  const now = Date.parse("2028-11-13T00:30:00+08:00");
+  const clock = t.mock.method(Date, "now", () => now);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const attempt = submitPracticeAttempt(db, {
+      question_id: "Q-REL-03", answer_text: "合成首答", submission_id: randomUUID(),
+    });
+    submitPracticeJudgment(db, {
+      attempt_id: attempt.attempt_id, judge_source: "verified_rubric",
+      points: [{ stable_point_id: "pt.retest.pairing", verdict: "missed" }],
+    });
+    const schedule = db.prepare(
+      "SELECT schedule_id, sealed_question_id FROM retest_schedules",
+    ).get() as { schedule_id: string; sealed_question_id: string };
+    const payload = {
+      question_id: schedule.sealed_question_id, schedule_id: schedule.schedule_id,
+      attempt_role: "retest" as const, answer_text: "合成复测答案", submission_id: randomUUID(),
+    };
+    clock.mock.mockImplementation(() => now + 10 * DAY_MS);
+    assert.equal(getReviewSnapshot(db).evidenceSchedules[0].window_state, "absent_expired");
+    assert.throws(() => submitPracticeAttempt(db, payload), /窗口不匹配/);
+    clock.mock.mockImplementation(() => now + 6 * DAY_MS - 1);
+    assert.equal(getPracticeSnapshot(db, { scheduleId: schedule.schedule_id })
+      .questions.some((q) => q.question_id === schedule.sealed_question_id), false);
+    clock.mock.mockImplementation(() => now + 6 * DAY_MS);
+    assert.equal(getPracticeSnapshot(db, { scheduleId: schedule.schedule_id })
+      .questions.some((q) => q.question_id === schedule.sealed_question_id), true);
+    const first = submitPracticeAttempt(db, payload);
+    const retry = submitPracticeAttempt(db, payload);
+    assert.equal(retry.idempotent, true);
+    assert.equal(retry.attempt_id, first.attempt_id);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM practice_attempts").get() as { n: number }).n, 2);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM study_sessions_log").get() as { n: number }).n, 2);
+  } finally {
+    db.close();
+  }
+});
+
+test("a practice view holding an obsolete version cannot write attempts or objective signals", () => {
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const view = getPracticeSnapshot(db, { questionId: "Q-REL-01" });
+    const objective = view.objectiveQuestions.find((q) => q.question_id === "Q-REL-01-MC")!;
+    const subjective = view.selected!;
+    const staleObjective = {
+      question_id: objective.question_id, picked_option: "A",
+      question_version: objective.question_version,
+      pack_version: objective.pack_version,
+    };
+    const staleSubjective = {
+      question_id: subjective.question_id, submission_id: randomUUID(), answer_text: "合成旧版作答",
+      question_version: subjective.question_version,
+      pack_version: subjective.pack_version,
+      rubric_version: subjective.rubric_version,
+    };
+    const receipt = submitPracticeAttempt(db, {
+      ...staleSubjective, submission_id: randomUUID(), answer_text: "合成已交作答",
+    });
+    const upgrade = loadPackBundleFromDir(path.join(packsRoot, "psych-312-reliability"));
+    upgrade.manifest.pack_version = "0.99.0";
+    for (const question of upgrade.questions) {
+      if ([objective.question_id, subjective.question_id].includes(question.question_id)) {
+        question.question_version = "revision-test";
+      }
+    }
+    upgrade.manifest.checksum_sha256 = computePackChecksum(upgrade);
+    importContentPackFromBundle(db, upgrade);
+    const refusals = [
+      () => submitObjectiveAnswer(db, staleObjective),
+      () => submitPracticeAttempt(db, staleSubjective),
+    ].map((submit) => {
+      try { submit(); return false; }
+      catch (err) { return err instanceof Error && /刷新/.test(err.message); }
+    });
+    assert.deepEqual(refusals, [true, true]);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM stage_events").get() as { n: number }).n, 0);
+    assert.equal((db.prepare("SELECT COUNT(*) AS n FROM practice_attempts").get() as { n: number }).n, 1);
+    const retry = submitPracticeAttempt(db, {
+      ...staleSubjective, submission_id: db.prepare("SELECT submission_id FROM practice_attempts WHERE attempt_id = ?")
+        .pluck().get(receipt.attempt_id) as string,
+      answer_text: "合成已交作答",
+    });
+    assert.deepEqual(retry, { ...receipt, idempotent: true });
+
+    assert.equal(submitObjectiveAnswer(db, { question_id: objective.question_id, picked_option: "A" })?.ok, true);
+    const fresh = submitPracticeAttempt(db, {
+      question_id: subjective.question_id, submission_id: staleSubjective.submission_id,
+      answer_text: "未带版本的兼容作答",
+    });
+    assert.equal(fresh.ok, true);
+    assert.deepEqual(db.prepare("SELECT pack_version, question_version FROM practice_attempts WHERE attempt_id = ?")
+      .get(fresh.attempt_id), { pack_version: "0.99.0", question_version: "revision-test" });
+  } finally {
+    db.close();
+  }
+});
+
+test("an answer awaiting its first judgment is protected across pack toggles and rubric upgrades", () => {
+  const db = openDatabase(":memory:");
+  const questionId = "Q-REL-03";
+  const pointId = "pt.retest.pairing";
+  const packId = "psych-312-reliability";
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const submit = (answer_text: string) => submitPracticeAttempt(db, {
+      question_id: questionId, submission_id: randomUUID(), answer_text,
+    });
+    const judge = (attempt_id: string) => submitPracticeJudgment(db, {
+      attempt_id, judge_source: "verified_rubric",
+      points: [{ stable_point_id: pointId, verdict: "hit" }],
+    });
+    const waiting = submit("旧版本待核对的合成原答");
+
+    handlePackAction(db, { action: "toggle", pack_id: packId, enabled: false });
+    assert.throws(() => judge(waiting.attempt_id), /停用/);
+    assert.equal(getPointHistory(db, { stablePointId: pointId }).judgments.length, 0);
+    handlePackAction(db, { action: "toggle", pack_id: packId, enabled: true });
+    const judged = submit("旧版本另一条用于核对历史的合成原答");
+    assert.equal(judge(judged.attempt_id)?.ok, true);
+    const beforeHistory = getPointHistory(db, { stablePointId: pointId }).judgments[0];
+
+    const upgrade = loadPackBundleFromDir(path.join(packsRoot, packId));
+    upgrade.manifest.pack_version = "0.99.1";
+    const changed = upgrade.questions.find((q) => q.question_id === questionId)!;
+    changed.question_version = "question-synthetic-b5";
+    changed.rubric_version = "rubric-synthetic-b5";
+    changed.stem = "合成新版题干，用于验证旧原答与新版量规隔离。";
+    for (const r of upgrade.rubrics.filter((r) => r.question_id === questionId)) {
+      r.rubric_version = changed.rubric_version;
+    }
+    upgrade.manifest.checksum_sha256 = computePackChecksum(upgrade);
+    importContentPackFromBundle(db, upgrade);
+
+    assert.throws(() => judge(waiting.attempt_id), /更新/);
+    const oldHistory = getPointHistory(db, { stablePointId: pointId }).judgments;
+    assert.equal(oldHistory.length, 1);
+    assert.equal(oldHistory[0].answer_text, "旧版本另一条用于核对历史的合成原答");
+    assert.equal(oldHistory[0].judgment_id, beforeHistory.judgment_id);
+    assert.equal(oldHistory[0].rubric_version, "rubric-rel-v1");
+    assert.equal(oldHistory[0].stem, null);
+
+    const fresh = submit("合成新版原答");
+    assert.equal(judge(fresh.attempt_id)?.ok, true);
+    assert.deepEqual(db.prepare(`
+      SELECT rubric_version FROM point_judgments WHERE attempt_id = ?
+    `).get(fresh.attempt_id), { rubric_version: "rubric-synthetic-b5" });
+  } finally {
+    db.close();
+  }
+});
+
+test("replaying a completed original judgment does not create another retest or revision", (t) => {
+  const now = Date.parse("2028-11-13T10:00:00+08:00");
+  const clock = t.mock.method(Date, "now", () => now);
+  const db = openDatabase(":memory:");
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const first = submitPracticeAttempt(db, {
+      question_id: "Q-REL-03", submission_id: randomUUID(), answer_text: "合成旧作答",
+    });
+    const judgment = {
+      attempt_id: first.attempt_id,
+      judge_source: "verified_rubric" as const,
+      points: [{ stable_point_id: "pt.retest.pairing", verdict: "missed" as const }],
+    };
+    assert.equal(submitPracticeJudgment(db, judgment)?.ok, true);
+    const originalSchedule = db.prepare("SELECT schedule_id, sealed_question_id FROM retest_schedules").get() as {
+      schedule_id: string;
+      sealed_question_id: string;
+    };
+    const earlyRetry = submitPracticeJudgment(db, judgment);
+    assert.equal(earlyRetry?.scheduled[0].scheduleId, originalSchedule.schedule_id);
+    assert.equal(earlyRetry?.scheduled[0].sealedQuestionId, null);
+    clock.mock.mockImplementation(() => now + 6 * DAY_MS);
+    submitPracticeAttempt(db, {
+      question_id: originalSchedule.sealed_question_id, schedule_id: originalSchedule.schedule_id,
+      submission_id: randomUUID(), attempt_role: "retest", answer_text: "合成复测作答",
+    });
+    submitPracticeJudgment(db, judgment);
+    assert.deepEqual(db.prepare("SELECT schedule_id, status FROM retest_schedules").all(), [
+      { schedule_id: originalSchedule.schedule_id, status: "completed" },
+    ]);
+    assert.equal(getPointHistory(db, { stablePointId: "pt.retest.pairing" }).judgments.length, 1);
+  } finally {
+    db.close();
+  }
+});
+
+test("replaying an old judgment does not restore its superseded point reminder", () => {
+  const db = openDatabase(":memory:");
+  const point = "pt.retest.pairing";
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const record = (answer_text: string, personal_reminder: string) => ({
+      attempt_id: submitPracticeAttempt(db, {
+        question_id: "Q-REL-03", answer_text, submission_id: randomUUID(),
+      }).attempt_id,
+      judge_source: "self_eval" as const,
+      points: [{ stable_point_id: point, verdict: "hit" as const, personal_reminder }],
+    });
+    const first = record("合成第一次作答", "第一次提醒");
+    submitPracticeJudgment(db, first);
+    submitPracticeJudgment(db, record("合成第二次作答", "后来新提醒"));
+    assert.equal(getPointHistory(db, { stablePointId: point }).personal_reminder, "后来新提醒");
+    submitPracticeJudgment(db, first);
+    assert.equal(getPointHistory(db, { stablePointId: point }).personal_reminder, "后来新提醒");
+  } finally {
+    db.close();
+  }
+});
+
+test("replaying an initial pending judgment does not supersede a later explicit decision", (t) => {
+  const now = Date.UTC(2028, 10, 13);
+  const clock = t.mock.method(Date, "now", () => now);
+  const db = openDatabase(":memory:");
+  const stable_point_id = "pt.retest.pairing";
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const { attempt_id } = submitPracticeAttempt(db, {
+      question_id: "Q-REL-03", answer_text: "合成待核原答", submission_id: randomUUID(),
+    });
+    const first = {
+      attempt_id, judge_source: "verified_rubric" as const,
+      points: [{ stable_point_id, verdict: "pending" as const }],
+    };
+    submitPracticeJudgment(db, first);
+    const revise = (verdict: "hit" | "missed") => resolvePendingJudgment(db, {
+      attempt_id, stable_point_id, verdict, judge_source: "regrade_override",
+      revision_type: "regrade", reason_note: "合成显式复盘改判",
+    });
+    clock.mock.mockImplementation(() => now + 1000);
+    assert.ok(revise("hit")?.ok);
+    clock.mock.mockImplementation(() => now + 2000);
+    const retry = submitPracticeJudgment(db, first);
+    assert.equal(retry?.summary.counts.hit, 1);
+    assert.equal(retry?.summary.counts.pending, 0);
+    const history = () => getPointHistory(db, { stablePointId: stable_point_id }).judgments;
+    assert.deepEqual(history().map((row) => row.verdict), ["hit", "pending"]);
+    assert.equal(getReviewSnapshot(db).weeklyReport.pendingCount, 0);
+    clock.mock.mockImplementation(() => now + 3000);
+    assert.ok(revise("missed")?.ok);
+    assert.deepEqual(history().map((row) => row.verdict), ["missed", "hit", "pending"]);
+  } finally {
+    db.close();
+  }
+});
+
+test("pending review shows prior answers without borrowing an upgraded reference or rubric", () => {
+  const db = openDatabase(":memory:");
+  const questionId = "Q-REL-03";
+  const pointId = "pt.retest.pairing";
+  try {
+    scanAndImportContentPacks(db, packsRoot);
+    const attempt = submitPracticeAttempt(db, {
+      question_id: questionId, submission_id: randomUUID(), answer_text: "待核旧版合成原答",
+    });
+    submitPracticeJudgment(db, {
+      attempt_id: attempt.attempt_id,
+      judge_source: "verified_rubric",
+      points: [{ stable_point_id: pointId, verdict: "pending" }],
+    });
+    const original = getReviewSnapshot(db).pendingItems[0];
+    assert.ok(original.reference_answer);
+    assert.ok(original.rule_text);
+    const upgrade = loadPackBundleFromDir(path.join(packsRoot, "psych-312-reliability"));
+    upgrade.manifest.pack_version = "0.99.3";
+    const question = upgrade.questions.find((q) => q.question_id === questionId)!;
+    question.reference_answer = "合成新版参考答案";
+    const rubric = upgrade.rubrics.find((r) => r.question_id === questionId && r.stable_point_id === pointId)!;
+    rubric.rule_text = "合成新版核对规则";
+    upgrade.manifest.checksum_sha256 = computePackChecksum(upgrade);
+    importContentPackFromBundle(db, upgrade);
+
+    const pending = getReviewSnapshot(db).pendingItems[0];
+    assert.equal(pending.judgment_id, original.judgment_id);
+    assert.equal(pending.answer_text, "待核旧版合成原答");
+    assert.deepEqual([pending.reference_answer, pending.rule_text], ["", ""]);
   } finally {
     db.close();
   }

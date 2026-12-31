@@ -229,6 +229,9 @@ export interface PracticeAttemptInput {
   user_alias: string;
   exam_scope_id: string;
   question_id: string;
+  question_version?: string;
+  pack_version?: string;
+  rubric_version?: string;
   attempt_role: AttemptRole;
   input_mode: InputMode;
   answer_text: string;
@@ -277,6 +280,7 @@ export interface PackUpgradeDiffPreview {
   updatedQuestions: string[];
   removedQuestions: string[];
   updatedRubrics: number;
+  sameVersionChangedQuestionIds: string[];
   protectedUserCounts: {
     notes: number;
     reminders: number;
@@ -355,6 +359,7 @@ export interface RestorePreviewResult {
     title: string;
     updated_at: number;
     blockedByTombstone: boolean;
+    alreadyPresent?: boolean;
     newerLocalExists?: boolean;
     localUpdatedAt?: number | null;
   }>;

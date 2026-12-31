@@ -28,6 +28,7 @@ interface QrQuestionItem {
   pack_id: string;
   pack_version: string;
   question_id: string;
+  question_version?: string;
   rubric_version: string;
   stem: string;
   reference_answer: string;
@@ -48,6 +49,7 @@ interface QrResult {
     pack_id: string;
     pack_version: string;
     question_id: string;
+    rubric_version: string;
     stem_preview: string;
   }>;
 }
@@ -74,6 +76,7 @@ export function QrClient({
     pack_id: string;
     pack_version: string;
     question_id: string;
+    rubric_version: string;
     stem_preview: string;
   }>;
 }) {
@@ -95,7 +98,11 @@ export function QrClient({
   const [activeBatchIdx, setActiveBatchIdx] = useState(0);
   const [selfVerdicts, setSelfVerdicts] = useState<Record<string, "hit" | "missed" | "pending">>({});
   const [selfSummary, setSelfSummary] = useState("");
-  const [selfSaved, setSelfSaved] = useState(false);
+  const [selfSavedIds, setSelfSavedIds] = useState<string[]>([]);
+  const [selfCheckFailure, setSelfCheckFailure] = useState<string | null>(null);
+  const paperSubmissionIds = useRef(new Map<string, string>());
+  const paperSubmitInFlight = useRef(false);
+  const resolveGeneration = useRef(0);
 
   const toast = useToast();
 
@@ -114,8 +121,9 @@ export function QrClient({
   useEffect(() => () => stopCamera(), [stopCamera]);
 
   const resolve = useCallback(async (target: string) => {
+    if (paperSubmitInFlight.current) return;
+    const generation = ++resolveGeneration.current;
     setBusy(true);
-    setSelfSaved(false);
     try {
       const res = await fetch("/api/qr/resolve", {
         method: "POST",
@@ -124,7 +132,11 @@ export function QrClient({
       });
       if (res.ok) {
         const d = (await res.json()) as QrResult;
+        if (generation !== resolveGeneration.current) return;
         setResult(d);
+        paperSubmissionIds.current.clear();
+        setSelfSavedIds([]);
+        setSelfCheckFailure(null);
         setActiveBatchIdx(0);
         const initV: Record<string, "hit" | "missed" | "pending"> = {};
         const allItems = d.batchItems && d.batchItems.length > 0
@@ -140,7 +152,7 @@ export function QrClient({
         setSelfVerdicts(initV);
       }
     } finally {
-      setBusy(false);
+      if (generation === resolveGeneration.current) setBusy(false);
     }
   }, []);
 
@@ -254,28 +266,50 @@ export function QrClient({
         : result?.question
           ? [{ question: result.question, rubrics: result.rubrics ?? [] }]
           : [];
-    if (itemsToSubmit.length === 0 || busy) return;
+    const pending = itemsToSubmit.filter(({ question, rubrics }) =>
+      rubrics.length > 0 && !selfSavedIds.includes(question.question_id));
+    if (pending.length === 0 || busy || paperSubmitInFlight.current) return;
+    paperSubmitInFlight.current = true;
     setBusy(true);
+    setSelfCheckFailure(null);
     try {
       let okCount = 0;
-      for (const it of itemsToSubmit) {
-        if (it.rubrics.length === 0) continue;
-        const res = await fetch("/api/qr/self-check", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            question_id: it.question.question_id,
-            answer_summary: selfSummary,
-            points: it.rubrics.map((r) => ({
-              stable_point_id: r.stable_point_id,
-              verdict: selfVerdicts[`${it.question.question_id}::${r.stable_point_id}`] ?? "hit",
-            })),
-          }),
-        });
-        if (res.ok) okCount += 1;
+      const failures = new Set<string>();
+      for (const { question, rubrics } of pending) {
+        const questionId = question.question_id;
+        try {
+          const submissionId = paperSubmissionIds.current.get(questionId) ?? crypto.randomUUID();
+          paperSubmissionIds.current.set(questionId, submissionId);
+          const res = await fetch("/api/qr/self-check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              question_id: questionId,
+              question_version: question.question_version,
+              pack_version: question.pack_version,
+              rubric_version: question.rubric_version,
+              submission_id: submissionId,
+              answer_summary: selfSummary,
+              points: rubrics.map((r) => ({
+                stable_point_id: r.stable_point_id,
+                verdict: selfVerdicts[`${questionId}::${r.stable_point_id}`] ?? "hit",
+              })),
+            }),
+          });
+          if (res.ok) {
+            okCount += 1;
+            setSelfSavedIds((prev) => [...prev, questionId]);
+          } else {
+            const data = await res.json().catch(() => null);
+            failures.add(data?.error || "暂时无法保存纸笔自核，请重试。");
+          }
+        } catch {
+          failures.add("无法连接本机服务，请重试。");
+        }
       }
-      if (okCount > 0) {
-        setSelfSaved(true);
+      if (failures.size > 0) {
+        setSelfCheckFailure(`本次有 ${pending.length - okCount} 道题未保存。${[...failures].join(" ")}`);
+      } else if (okCount > 0) {
         toast.show(
           okCount > 1
             ? `已一次提交本卷 ${okCount} 道题的纸笔自核记录`
@@ -283,6 +317,7 @@ export function QrClient({
         );
       }
     } finally {
+      paperSubmitInFlight.current = false;
       setBusy(false);
     }
   }
@@ -464,7 +499,7 @@ export function QrClient({
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
-                        const quickPayload = `KYOPEN1|${fq.pack_id}|${fq.pack_version}|${fq.question_id}|rubric-rel-v1|`;
+                        const quickPayload = `KYOPEN1|${fq.pack_id}|${fq.pack_version}|${fq.question_id}|${fq.rubric_version}|`;
                         setPayload(quickPayload);
                         setQrTab("scan");
                         void resolve(quickPayload);
@@ -500,6 +535,9 @@ export function QrClient({
             if (!activeItem) return null;
             const activeQ = activeItem.question;
             const activeRubrics = activeItem.rubrics;
+            const remainingCount = resolvedList.filter(({ question, rubrics }) =>
+              rubrics.length > 0 && !selfSavedIds.includes(question.question_id)).length;
+            const selfSaved = remainingCount === 0 && selfSavedIds.length > 0;
             return (
               <Section
                 title={
@@ -567,7 +605,7 @@ export function QrClient({
                                   className="verdict-btn"
                                   data-active={v === opt.id ? opt.id : undefined}
                                   aria-pressed={v === opt.id}
-                                  disabled={selfSaved}
+                                  disabled={busy || selfSavedIds.includes(activeQ.question_id)}
                                   onClick={() =>
                                     setSelfVerdicts((prev) => ({ ...prev, [vKey]: opt.id }))
                                   }
@@ -589,7 +627,7 @@ export function QrClient({
                         id="paper-selfcheck-note"
                         className="input"
                         value={selfSummary}
-                        disabled={selfSaved}
+                        disabled={busy || selfSaved}
                         onChange={(e) => setSelfSummary(e.target.value)}
                         placeholder="例如：纸上写漏了时间间隔过长的真实变化效应"
                       />
@@ -600,16 +638,17 @@ export function QrClient({
                         <button
                           type="button"
                           className="btn btn-primary btn-sm"
-                          disabled={busy || selfSaved}
+                          disabled={busy || remainingCount === 0}
                           onClick={() => void submitPaperSelfCheck()}
                         >
                           {selfSaved
                             ? "已提交纸笔自核"
                             : resolvedList.length > 1
-                              ? `提交本批 ${resolvedList.length} 题纸笔自核`
+                              ? `提交本批 ${remainingCount} 题纸笔自核`
                               : "提交纸笔自核记录"}
                         </button>
                       </div>
+                      {selfCheckFailure && <Callout tone="danger">{selfCheckFailure}</Callout>}
                     </div>
                   </div>
                 )}

@@ -95,7 +95,7 @@ export function computePriorityP(m: number, d: number, i: number): number {
 }
 
 /**
- * Proactively spread non-sealed backlog tasks across upcoming non-easy days.
+ * Spread non-sealed backlog across local calendar days, with less work on easy days.
  * Strictly NEVER shifts sealed evidence_retest windows [144h, 240h).
  */
 export function planNonSealedLoadBalance(
@@ -115,10 +115,12 @@ export function planNonSealedLoadBalance(
 
   let dayOffset = 1;
   for (const item of eligible) {
-    // Find earliest upcoming non-easy day with available capacity
+    // Find the next local day with available capacity, even across a clock change.
     while (dayOffset < 14) {
-      const candidateMs = now + dayOffset * DAY_MS;
-      const dow = new Date(candidateMs).getDay();
+      const candidateDay = new Date(now);
+      candidateDay.setDate(candidateDay.getDate() + dayOffset);
+      const candidateMs = candidateDay.getTime();
+      const dow = candidateDay.getDay();
       const cap = easySet.has(dow) ? Math.floor(maxDayBudget * 0.5) : maxDayBudget;
       const used = dayLoads.get(dayOffset) ?? 0;
       if (used + item.estimated_minutes <= cap) {
@@ -191,6 +193,7 @@ export function buildDailyQueue(options: {
     // Exam Ramp-Up: within 30 days of exam, pull near-due high-importance unrecovered items in
     if (
       dScore === null &&
+      examDateMs !== null && examDateMs > now &&
       examDaysRemaining !== null &&
       examDaysRemaining <= 30 &&
       c.source === "fsrs_daily" &&

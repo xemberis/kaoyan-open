@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
+import type { PackUpgradeDiffPreview, RestorePreviewResult } from "@kaoyan-open/kernel-schema";
 import {
   Callout,
   Disclosure,
@@ -140,6 +141,13 @@ const RESTORE_LABELS: Record<string, string> = {
   custom_questions: "自建笔记题",
 };
 
+type RestoreResponse = RestorePreviewResult & { applied?: boolean; error?: string };
+type RestoreAction = "preview" | "apply";
+
+function isRestorableNote(note: RestorePreviewResult["notesPreview"][number]) {
+  return !note.blockedByTombstone && !note.alreadyPresent && !note.newerLocalExists;
+}
+
 const SIMPLE_PROVIDER_LABELS: Record<string, string> = {
   deepseek: "DeepSeek（推荐·性价比高）",
   kimi: "Kimi（月之暗面）",
@@ -178,13 +186,17 @@ export function ToolsClient({
   );
   const [vocabBusyId, setVocabBusyId] = useState<string | null>(null);
   const [packImportJson, setPackImportJson] = useState("");
-  const [packDiff, setPackDiff] = useState<Record<string, unknown> | null>(null);
+  const [packDiff, setPackDiff] = useState<PackUpgradeDiffPreview | null>(null);
+  const packPreviewGeneration = useRef(0);
   const [clockOffset, setClockOffset] = useState(initialClockOffset);
 
   const [restoreInput, setRestoreInput] = useState("");
-  const [restorePreview, setRestorePreview] = useState<Record<string, unknown> | null>(null);
+  const [restoreResult, setRestoreResult] = useState<{ raw: string; data: RestoreResponse } | null>(null);
   const [excludeNoteIds, setExcludeNoteIds] = useState<string[]>([]);
-  const [restoreMsg, setRestoreMsg] = useState("");
+  const [restoreNotice, setRestoreNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [restorePending, setRestorePending] = useState<RestoreAction | null>(null);
+  const restoreGeneration = useRef(0);
+  const applyInFlight = useRef(false);
 
   const [byok, setByok] = useState<ByokStatus>(initialByok);
   const [providerInput, setProviderInput] = useState(initialByok.provider);
@@ -240,6 +252,8 @@ export function ToolsClient({
   }
 
   async function scanPacks() {
+    packPreviewGeneration.current += 1;
+    setPackDiff(null);
     const res = await fetch("/api/tools/packs", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -300,7 +314,22 @@ export function ToolsClient({
     }
   }
 
+  async function choosePackFile(file?: File) {
+    const generation = ++packPreviewGeneration.current;
+    setPackImportJson("");
+    setPackDiff(null);
+    if (!file) return;
+    try {
+      const text = await file.text();
+      if (generation === packPreviewGeneration.current) setPackImportJson(text);
+    } catch {
+      if (generation === packPreviewGeneration.current) toast.show("无法读取题包文件，请重新选择。");
+    }
+  }
+
   async function previewOrImportPack(action: "preview_diff" | "import") {
+    const generation = ++packPreviewGeneration.current;
+    if (action === "preview_diff") setPackDiff(null);
     try {
       const bundle = JSON.parse(packImportJson);
       const res = await fetch("/api/tools/packs", {
@@ -310,11 +339,12 @@ export function ToolsClient({
       });
       const d = await res.json();
       if (action === "preview_diff") {
-        setPackDiff(d.diff ?? null);
-        toast.show(d.ok ? "已生成更新差异预览（你的笔记和账本不会受影响）" : d.error || "预览失败");
+        if (generation !== packPreviewGeneration.current) return;
+        setPackDiff(d.ok ? d.diff ?? null : null);
+        toast.show(d.ok ? "已生成题包更新预览" : d.error || "预览失败");
       } else {
-        toast.show(d.ok ? `已无损导入 ${d.imported.packId} v${d.imported.packVersion}` : d.error || "导入失败");
-        if (d.ok) {
+        toast.show(d.ok ? `已导入 ${d.imported.packId} v${d.imported.packVersion}` : d.error || "导入失败");
+        if (d.ok && generation === packPreviewGeneration.current) {
           setPackImportJson("");
           setPackDiff(null);
         }
@@ -322,7 +352,9 @@ export function ToolsClient({
         refreshShell();
       }
     } catch (err) {
-      toast.show(`文件格式有误：${err instanceof Error ? err.message : String(err)}`);
+      if (generation === packPreviewGeneration.current) {
+        toast.show(`文件格式有误：${err instanceof Error ? err.message : String(err)}`);
+      }
     }
   }
 
@@ -340,10 +372,11 @@ export function ToolsClient({
   }
 
   async function downloadJsonBackup() {
+    const generation = restoreGeneration.current;
     const res = await fetch("/api/tools/export", { cache: "no-store" });
     if (!res.ok) return;
     const text = JSON.stringify(await res.json(), null, 2);
-    setRestoreInput(text);
+    if (generation === restoreGeneration.current) replaceRestoreInput(text);
     const blob = new Blob([text], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -369,27 +402,78 @@ export function ToolsClient({
     toast.show("已导出可读笔记与考前止血清单 (.md)");
   }
 
-  async function runRestore(action: "preview" | "apply", rawOverride?: string) {
-    const raw = rawOverride ?? restoreInput;
+  function replaceRestoreInput(raw: string) {
+    if (applyInFlight.current) return;
+    const generation = ++restoreGeneration.current;
+    setRestoreInput(raw);
+    setRestoreResult(null);
+    setRestoreNotice(null);
+    setRestorePending(null);
+    setExcludeNoteIds([]);
+    return generation;
+  }
+
+  async function previewRestoreFile(file: File) {
+    const generation = replaceRestoreInput("");
+    if (generation === undefined) return;
+    setRestorePending("preview");
     try {
-      const bundle = JSON.parse(raw);
+      const raw = await file.text();
+      if (generation !== restoreGeneration.current) return;
+      setRestoreInput(raw);
+      await runRestore("preview", raw);
+    } catch {
+      if (generation === restoreGeneration.current) {
+        setRestoreNotice({ text: "无法读取备份文件，请重新选择。", error: true });
+        setRestorePending(null);
+      }
+    }
+  }
+
+  async function runRestore(action: RestoreAction, rawOverride?: string) {
+    if (applyInFlight.current || (action === "apply" && !canConfirmRestore)) return;
+    const raw = rawOverride ?? restoreInput;
+    const selectedExclusions = rawOverride === undefined ? excludeNoteIds : [];
+    const generation = ++restoreGeneration.current;
+    if (action === "apply") applyInFlight.current = true;
+    else setRestoreResult(null);
+    setRestorePending(action);
+    setRestoreNotice(null);
+    try {
+      let bundle: unknown;
+      try {
+        bundle = JSON.parse(raw);
+      } catch {
+        setRestoreNotice({ text: "备份文件格式无效，请检查 JSON 后重新预览。", error: true });
+        return;
+      }
       const res = await fetch("/api/tools/restore", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, bundle, excludeNoteIds }),
+        body: JSON.stringify({ action, bundle, excludeNoteIds: selectedExclusions }),
       });
-      const data = await res.json();
-      setRestorePreview(data);
-      setRestoreMsg(
-        action === "apply"
-          ? data.applied
-            ? "恢复完成！已自动跳过你删过的旧笔记，并保留了本机较新版本。"
-            : "恢复未通过校验，请查看下方提示。"
-          : "已预览备份内容，确认无误后再点「确认恢复」。",
-      );
-    } catch (err) {
-      setRestoreMsg(`备份文件格式无效：${err instanceof Error ? err.message : String(err)}`);
-      setRestorePreview(null);
+      const data = await res.json().catch(() => null) as RestoreResponse | null;
+      if (generation !== restoreGeneration.current) return;
+      if (!res.ok || !data || (action === "apply" && !data.applied)) {
+        setRestoreNotice({
+          text: data?.error || data?.errors?.[0] || "备份操作未完成，请重试。",
+          error: true,
+        });
+        return;
+      }
+      setRestoreResult({ raw, data });
+      if (action === "apply") {
+        setRestoreNotice({ text: `恢复完成，本次恢复 ${data.restorableCounts.notes} 条笔记。` });
+      } else if (!data.valid) {
+        setRestoreNotice({ text: data.errors?.[0] || "备份校验未通过，请检查文件。", error: true });
+      }
+    } catch {
+      if (generation === restoreGeneration.current) {
+        setRestoreNotice({ text: "无法连接本机恢复服务，请重试。", error: true });
+      }
+    } finally {
+      if (action === "apply") applyInFlight.current = false;
+      if (generation === restoreGeneration.current) setRestorePending(null);
     }
   }
 
@@ -446,15 +530,20 @@ export function ToolsClient({
     await loadAll();
   }
 
-  const restoreCounts = (restorePreview?.restorableCounts ?? null) as Record<string, number> | null;
-  const filtered = (restorePreview?.filteredByTombstone ?? []) as unknown[];
-  const restoreErrors = (restorePreview?.errors ?? []) as unknown[];
-  const notesPreview = (restorePreview?.notesPreview ?? []) as Array<{
-    note_id: string;
-    title: string;
-    blockedByTombstone: boolean;
-    newerLocalExists?: boolean;
-  }>;
+  const restorePreview = restoreResult?.raw === restoreInput ? restoreResult.data : null;
+  const restoreApplied = Boolean(restorePreview?.applied);
+  const canConfirmRestore = Boolean(restorePreview?.valid && !restoreApplied && !restorePending);
+  const filtered = restorePreview?.filteredByTombstone ?? [];
+  const restoreErrors = restorePreview?.errors ?? [];
+  const notesPreview = restorePreview?.notesPreview ?? [];
+  const restoreCounts = restorePreview?.restorableCounts
+    ? {
+        ...restorePreview.restorableCounts,
+        notes: restoreApplied
+          ? restorePreview.restorableCounts.notes
+          : notesPreview.filter((note) => isRestorableNote(note) && !excludeNoteIds.includes(note.note_id)).length,
+      }
+    : null;
 
   const byokDisclosure = (byokResult?.disclosure ?? null) as {
     estimate?: { estimatedInputTokens: number; estimatedOutputTokens: number; estimatedCostLabel: string };
@@ -502,16 +591,19 @@ export function ToolsClient({
             <div className="settings-panel-head row-between" style={{ alignItems: "flex-start" }}>
               <div>
                 <h2>题库与资料</h2>
-                <p>在这里启用或更新学科资料包；更新题库绝不会覆盖你自己的笔记、作答记录与掌握进度。</p>
+                <p>在这里启用或更新学科资料包。更新会保留你的笔记、作答记录与掌握进度。</p>
               </div>
               <button type="button" className="btn btn-sm" onClick={() => void scanPacks()}>
                 <IconRefresh size={14} />
                 刷新本地题库
               </button>
             </div>
+            <p className="text-xs subtle">
+              刷新本地题库前，如果目录里的题包改了既有题目，请先提高题包版本。沿用原版本可能让旧作答或旧纸卷匹配到新题目。
+            </p>
 
             <div className="stack-xs">
-              <strong className="text-xs subtle">官方开源样章（只读 · 勘误无损升级）</strong>
+              <strong className="text-xs subtle">官方开源样章（只读 · 可接收勘误更新）</strong>
               <div className="directory-list">
                 {packs
                   .filter((p) => p.pack_id !== "user-notes-custom")
@@ -640,10 +732,7 @@ export function ToolsClient({
                       type="file"
                       accept=".json,application/json"
                       className="sr-only"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (f) setPackImportJson(await f.text());
-                      }}
+                      onChange={(e) => void choosePackFile(e.target.files?.[0])}
                     />
                   </label>
                 </div>
@@ -661,12 +750,22 @@ export function ToolsClient({
                       className="btn btn-primary btn-sm"
                       onClick={() => void previewOrImportPack("import")}
                     >
-                      确认无损导入
+                      确认导入
                     </button>
                   </div>
                 )}
+                {packImportJson && !packDiff && (
+                  <p className="text-xs subtle" role="status">
+                    建议先查看更新。同一版本若改了既有题目，旧作答和旧纸卷可能对应新版内容，请先提高题包版本。
+                  </p>
+                )}
+                {Boolean(packDiff?.sameVersionChangedQuestionIds?.length) && (
+                  <Callout tone="warn" title="同一题包版本修改了既有题目" role="status">
+                    旧作答可能按新题面或新量规核对，旧纸卷也可能找到新版题目。建议先提高题包版本，再导入。
+                  </Callout>
+                )}
                 {packDiff && (
-                  <Callout tone="info" title="更新差异预览（你的笔记与账本零影响）">
+                  <Callout tone="info" title="题包更新预览">
                     <pre className="code">{JSON.stringify(packDiff, null, 2)}</pre>
                   </Callout>
                 )}
@@ -694,7 +793,7 @@ export function ToolsClient({
                   <span>建议每周下载一次完整备份，换电脑或重装系统时可直接恢复</span>
                 </div>
                 <div className="row">
-                  <button type="button" className="btn btn-primary btn-sm" onClick={() => void downloadJsonBackup()}>
+                  <button type="button" className="btn btn-primary btn-sm" disabled={restorePending === "apply"} onClick={() => void downloadJsonBackup()}>
                     <IconDownload size={14} />
                     下载完整备份 (.json)
                   </button>
@@ -717,14 +816,11 @@ export function ToolsClient({
                       type="file"
                       accept=".json,application/json"
                       className="sr-only"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        if (f) {
-                          const txt = await f.text();
-                          setRestoreInput(txt);
-                          setRestorePreview(null);
-                          await runRestore("preview", txt);
-                        }
+                      disabled={restorePending === "apply"}
+                      onChange={(e) => {
+                        const file = e.currentTarget.files?.[0];
+                        e.currentTarget.value = "";
+                        if (file) void previewRestoreFile(file);
                       }}
                     />
                   </label>
@@ -732,6 +828,7 @@ export function ToolsClient({
                     <button
                       type="button"
                       className="btn btn-primary btn-sm"
+                      disabled={!canConfirmRestore}
                       onClick={() => void runRestore("apply")}
                     >
                       确认恢复
@@ -741,7 +838,16 @@ export function ToolsClient({
               </div>
             </div>
 
-            {restoreMsg && <Callout tone="info">{restoreMsg}</Callout>}
+            {restorePending && (
+              <Callout tone="info" role="status">
+                {restorePending === "apply" ? "正在恢复备份…" : "正在预览备份…"}
+              </Callout>
+            )}
+            {restoreNotice && (
+              <Callout tone={restoreNotice.error ? "danger" : "success"} role={restoreNotice.error ? "alert" : "status"}>
+                {restoreNotice.text}
+              </Callout>
+            )}
 
             {restorePreview && (
               <div className="stack">
@@ -768,16 +874,16 @@ export function ToolsClient({
 
                 {notesPreview.length > 0 && (
                   <div className="stack-sm">
-                    <span className="text-xs subtle">勾选要恢复的笔记：</span>
+                    <span className="text-xs subtle">{restoreApplied ? "本次核对的笔记" : "勾选要恢复的笔记"}</span>
                     <div className="list">
                       {notesPreview.map((np) => {
-                        const excluded = excludeNoteIds.includes(np.note_id);
+                        const eligible = isRestorableNote(np);
                         return (
                           <label key={np.note_id} className="list-row" style={{ cursor: "pointer" }}>
                             <input
                               type="checkbox"
-                              disabled={np.blockedByTombstone || Boolean(np.newerLocalExists)}
-                              checked={!np.blockedByTombstone && !np.newerLocalExists && !excluded}
+                              disabled={!eligible || restoreApplied || restorePending === "apply"}
+                              checked={eligible && !excludeNoteIds.includes(np.note_id)}
                               onChange={(e) => {
                                 if (e.target.checked) {
                                   setExcludeNoteIds((prev) => prev.filter((x) => x !== np.note_id));
@@ -789,6 +895,7 @@ export function ToolsClient({
                             <span className="text-sm grow">{np.title}</span>
                             {np.blockedByTombstone && <Tag tone="danger">已删跳过</Tag>}
                             {np.newerLocalExists && <Tag tone="warn">本机较新 · 保留本机</Tag>}
+                            {np.alreadyPresent && <Tag>本机已有相同笔记</Tag>}
                           </label>
                         );
                       })}
@@ -797,7 +904,7 @@ export function ToolsClient({
                 )}
 
                 {restoreCounts && (
-                  <div className="row">
+                  <div className="row" aria-live="polite">
                     {Object.entries(restoreCounts).map(([k, v]) => (
                       <Tag key={k} tone="outline">
                         {RESTORE_LABELS[k] ?? k} {v}
@@ -815,14 +922,15 @@ export function ToolsClient({
                   className="textarea mono"
                   style={{ fontSize: 12, minHeight: 110 }}
                   value={restoreInput}
-                  onChange={(e) => setRestoreInput(e.target.value)}
+                  disabled={restorePending === "apply"}
+                  onChange={(e) => replaceRestoreInput(e.target.value)}
                   placeholder="粘贴备份 JSON 文本…"
                 />
                 <div className="row">
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={!restoreInput.trim()}
+                    disabled={!restoreInput.trim() || Boolean(restorePending)}
                     onClick={() => void runRestore("preview")}
                   >
                     预览内容
@@ -830,7 +938,7 @@ export function ToolsClient({
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
-                    disabled={!restoreInput.trim()}
+                    disabled={!canConfirmRestore}
                     onClick={() => void runRestore("apply")}
                   >
                     确认恢复

@@ -1,11 +1,13 @@
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { computePackChecksum } from "./pack-checksum.js";
 import type {
   ContentPackBundle,
   ContentPackCounts,
   ContentPackManifest,
 } from "./types";
+
+export { computePackChecksum, stableStringify } from "./pack-checksum.js";
 
 export const SUPPORTED_SCHEMA_VERSION = "1.0.0";
 
@@ -17,24 +19,6 @@ export class PackValidationError extends Error {
     super(message);
     this.name = "PackValidationError";
   }
-}
-
-export function stableStringify(value: unknown): string {
-  if (value === null || typeof value !== "object") {
-    return JSON.stringify(value);
-  }
-  if (Array.isArray(value)) {
-    return "[" + value.map((item) => stableStringify(item)).join(",") + "]";
-  }
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  return (
-    "{" +
-    keys
-      .map((key) => `${JSON.stringify(key)}:${stableStringify(obj[key])}`)
-      .join(",") +
-    "}"
-  );
 }
 
 export function computePackCounts(
@@ -66,32 +50,6 @@ export function computePackCounts(
     total_questions: bundle.questions.length,
     rubric_points: bundle.rubrics.length,
   };
-}
-
-export function computePackChecksum(bundle: ContentPackBundle): string {
-  const manifestWithoutHash: Omit<ContentPackManifest, "checksum_sha256"> = {
-    pack_id: bundle.manifest.pack_id,
-    pack_version: bundle.manifest.pack_version,
-    schema_version: bundle.manifest.schema_version,
-    subject_group: bundle.manifest.subject_group,
-    title: bundle.manifest.title,
-    optional_flag: bundle.manifest.optional_flag,
-    ...(bundle.manifest.demo_placeholder !== undefined
-      ? { demo_placeholder: bundle.manifest.demo_placeholder }
-      : {}),
-    license: bundle.manifest.license,
-    source_note: bundle.manifest.source_note,
-    counts: bundle.manifest.counts,
-    rights: bundle.manifest.rights,
-  };
-  const payload = stableStringify({
-    manifest: manifestWithoutHash,
-    examScopes: bundle.examScopes,
-    concepts: bundle.concepts,
-    questions: bundle.questions,
-    rubrics: bundle.rubrics,
-  });
-  return createHash("sha256").update(payload, "utf8").digest("hex");
 }
 
 export function loadPackBundleFromDir(packDir: string): ContentPackBundle {
@@ -134,6 +92,12 @@ export function validateContentPack(
     issues.push(
       `schema_version 不兼容：期望 ${SUPPORTED_SCHEMA_VERSION}，实际 ${String(m.schema_version)}`,
     );
+  }
+  if (typeof m.title !== "string" || !m.title.trim()) {
+    issues.push("内容包标题 (title) 缺失或无效");
+  }
+  if (typeof m.optional_flag !== "boolean") {
+    issues.push("可选标志 (optional_flag) 缺失或无效");
   }
   if (!m.license || m.license.trim().length < 2) {
     issues.push("缺少明确的内容许可 (license)");

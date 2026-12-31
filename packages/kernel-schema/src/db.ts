@@ -10,11 +10,13 @@ import {
 } from "./migrations";
 import {
   loadPackBundleFromDir,
+  PackValidationError,
   validateContentPack,
 } from "./pack-validator";
 import type {
   AttemptDraftRecord,
   ContentPackBundle,
+  ContentPackCounts,
   DeletionTombstone,
   InstalledPackRow,
   PackUpgradeDiffPreview,
@@ -31,6 +33,13 @@ export class IsolatedDbRequiredError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "IsolatedDbRequiredError";
+  }
+}
+
+export class PracticeContentChangedError extends Error {
+  constructor(message = "题目所在内容包已停用或更新，请刷新练习页后重试。") {
+    super(message);
+    this.name = "PracticeContentChangedError";
   }
 }
 
@@ -115,6 +124,8 @@ export function previewPackUpgradeDiff(
   const existingPack = db
     .prepare("SELECT pack_version FROM content_packs WHERE pack_id = ?")
     .get(packId) as { pack_version: string } | undefined;
+  const sameVersion = existingPack?.pack_version === bundle.manifest.pack_version;
+  const sameVersionChanges = new Set<string>();
 
   const existingConcepts = new Map<string, string>();
   for (const r of db
@@ -134,11 +145,18 @@ export function previewPackUpgradeDiff(
   }
   const removedConcepts = [...existingConcepts.keys()].filter((id) => !incomingConceptIds.has(id));
 
-  const existingQuestions = new Map<string, string>();
+  const questionContent = (stem: string, reference: string, options: string[], answer: string | null) =>
+    JSON.stringify([stem, reference, options, answer]);
+  const existingQuestions = new Map<string, { version: string; content: string }>();
   for (const r of db
-    .prepare("SELECT question_id, question_version || '|' || stem || '|' || reference_answer AS sig FROM question_items WHERE pack_id = ?")
-    .all(packId) as Array<{ question_id: string; sig: string }>) {
-    existingQuestions.set(r.question_id, r.sig);
+    .prepare(`SELECT question_id, question_version, stem, reference_answer, options_json, correct_option
+              FROM question_items WHERE pack_id = ?`)
+    .all(packId) as Array<{ question_id: string; question_version: string; stem: string; reference_answer: string;
+      options_json: string | null; correct_option: string | null }>) {
+    existingQuestions.set(r.question_id, {
+      version: r.question_version,
+      content: questionContent(r.stem, r.reference_answer, JSON.parse(r.options_json ?? "[]"), r.correct_option),
+    });
   }
 
   const incomingQuestionIds = new Set<string>();
@@ -146,28 +164,53 @@ export function previewPackUpgradeDiff(
   const updatedQuestions: string[] = [];
   for (const q of bundle.questions) {
     incomingQuestionIds.add(q.question_id);
-    const sig = `${q.question_version}|${q.stem}|${q.reference_answer}`;
-    if (!existingQuestions.has(q.question_id)) addedQuestions.push(q.question_id);
-    else if (existingQuestions.get(q.question_id) !== sig) updatedQuestions.push(q.question_id);
+    const old = existingQuestions.get(q.question_id);
+    if (!old) {
+      addedQuestions.push(q.question_id);
+      continue;
+    }
+    const changed = old.content !== questionContent(q.stem, q.reference_answer, q.options ?? [], q.correct_option ?? null);
+    if (changed || old.version !== q.question_version) updatedQuestions.push(q.question_id);
+    if (sameVersion && changed) sameVersionChanges.add(q.question_id);
   }
   const removedQuestions = [...existingQuestions.keys()].filter((id) => !incomingQuestionIds.has(id));
 
-  const existingRubrics = new Map<string, string>();
+  const rubricContent = (rule: string, weight: number | null, required: boolean, accepts: string[], rejects: string[]) =>
+    JSON.stringify([rule, weight, required, accepts, rejects]);
+  const rubricKey = (questionId: string, pointId: string) => JSON.stringify([questionId, pointId]);
+  const existingRubrics = new Map<string, { questionId: string; version: string; content: string }>();
   for (const r of db
     .prepare(
-      `SELECT rp.question_id || '::' || rp.stable_point_id AS k, rp.rubric_version || '|' || rp.rule_text AS sig
+      `SELECT rp.question_id, rp.stable_point_id, rp.rubric_version, rp.rule_text, rp.weight,
+              rp.required, rp.accept_examples_json, rp.reject_examples_json
        FROM rubric_points rp
        JOIN question_items q ON q.question_id = rp.question_id
        WHERE q.pack_id = ?`,
     )
-    .all(packId) as Array<{ k: string; sig: string }>) {
-    existingRubrics.set(r.k, r.sig);
+    .all(packId) as Array<{ question_id: string; stable_point_id: string; rubric_version: string; rule_text: string;
+      weight: number | null; required: number; accept_examples_json: string; reject_examples_json: string }>) {
+    existingRubrics.set(rubricKey(r.question_id, r.stable_point_id), {
+      questionId: r.question_id,
+      version: r.rubric_version,
+      content: rubricContent(r.rule_text, r.weight, r.required === 1,
+        JSON.parse(r.accept_examples_json), JSON.parse(r.reject_examples_json)),
+    });
   }
+  const removedRubrics = new Set(existingRubrics.keys());
   let updatedRubrics = 0;
   for (const r of bundle.rubrics) {
-    const k = `${r.question_id}::${r.stable_point_id}`;
-    const sig = `${r.rubric_version}|${r.rule_text}`;
-    if (!existingRubrics.has(k) || existingRubrics.get(k) !== sig) updatedRubrics += 1;
+    const key = rubricKey(r.question_id, r.stable_point_id);
+    const old = existingRubrics.get(key);
+    const changed = !old || old.content !== rubricContent(r.rule_text, r.weight, r.required, r.accept_examples, r.reject_examples);
+    removedRubrics.delete(key);
+    if (changed || old?.version !== r.rubric_version) updatedRubrics += 1;
+    if (sameVersion && changed && existingQuestions.has(r.question_id)) sameVersionChanges.add(r.question_id);
+  }
+  if (sameVersion) {
+    for (const key of removedRubrics) {
+      const questionId = existingRubrics.get(key)!.questionId;
+      if (incomingQuestionIds.has(questionId)) sameVersionChanges.add(questionId);
+    }
   }
 
   const count = (sql: string) =>
@@ -185,6 +228,7 @@ export function previewPackUpgradeDiff(
     updatedQuestions,
     removedQuestions,
     updatedRubrics,
+    sameVersionChangedQuestionIds: [...sameVersionChanges],
     protectedUserCounts: {
       notes: count("SELECT COUNT(*) AS c FROM user_notes"),
       reminders: count("SELECT COUNT(*) AS c FROM point_reminders"),
@@ -219,6 +263,21 @@ export function importContentPackFromBundle(
         : 1;
 
   const tx = db.transaction(() => {
+    const familyIds = new Set<string>();
+    for (const c of bundle.concepts) {
+      for (const familyId of c.family_ids) familyIds.add(familyId);
+    }
+    for (const q of bundle.questions) familyIds.add(q.family_id);
+    const getOtherPack = db.prepare(
+      "SELECT pack_id FROM question_families WHERE family_id = ? AND pack_id <> ?",
+    );
+    for (const familyId of familyIds) {
+      const owner = getOtherPack.get(familyId, m.pack_id) as { pack_id: string } | undefined;
+      if (owner) {
+        throw new PackValidationError(`题族 ${familyId} 已属于内容包 ${owner.pack_id}，请更换题族标识后再导入`);
+      }
+    }
+
     db.prepare(
       `INSERT OR REPLACE INTO content_packs (
         pack_id, pack_version, schema_version, subject_group, title,
@@ -398,6 +457,7 @@ export function importContentPack(
 export function scanAndImportContentPacks(
   db: Database.Database,
   packsRootDir: string,
+  options: { onlyNew?: boolean } = {},
 ): {
   imported: Array<{ packId: string; packVersion: string }>;
   failed: Array<{ dir: string; error: string }>;
@@ -406,13 +466,18 @@ export function scanAndImportContentPacks(
   const failed: Array<{ dir: string; error: string }> = [];
   if (!fs.existsSync(packsRootDir)) return { imported, failed };
 
+  const findInstalled = options.onlyNew
+    ? db.prepare("SELECT 1 FROM content_packs WHERE pack_id = ?")
+    : null;
   const entries = fs.readdirSync(packsRootDir, { withFileTypes: true });
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const dirPath = path.join(packsRootDir, entry.name);
     if (!fs.existsSync(path.join(dirPath, "manifest.json"))) continue;
     try {
-      const res = importContentPack(db, dirPath, { verifyChecksum: true });
+      const bundle = loadPackBundleFromDir(dirPath);
+      if (findInstalled?.get(bundle.manifest.pack_id)) continue;
+      const res = importContentPackFromBundle(db, bundle, { verifyChecksum: true });
       imported.push({ packId: res.packId, packVersion: res.packVersion });
     } catch (err) {
       failed.push({
@@ -442,6 +507,23 @@ export function listInstalledPacks(db: Database.Database): InstalledPackRow[] {
   return db
     .prepare("SELECT * FROM content_packs ORDER BY demo_placeholder ASC, pack_id ASC")
     .all() as InstalledPackRow[];
+}
+
+export function getStoredPackCounts(db: Database.Database, packId: string): ContentPackCounts {
+  return db.prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM exam_scopes WHERE pack_id = @packId) AS exam_scopes,
+       (SELECT COUNT(*) FROM concepts WHERE pack_id = @packId) AS concepts,
+       (SELECT COUNT(*) FROM question_families WHERE pack_id = @packId) AS question_families,
+       COUNT(CASE WHEN role = 'initial' THEN 1 END) AS initial_questions,
+       COUNT(CASE WHEN role = 'sealed_variant' THEN 1 END) AS sealed_variants,
+       COUNT(CASE WHEN role = 'micro_check' THEN 1 END) AS micro_checks,
+       COUNT(*) AS total_questions,
+       (SELECT COUNT(*) FROM rubric_points rp
+        JOIN question_items q ON q.question_id = rp.question_id
+        WHERE q.pack_id = @packId) AS rubric_points
+     FROM question_items WHERE pack_id = @packId`,
+  ).get({ packId }) as ContentPackCounts;
 }
 
 export function localStudyDayFromMs(ms: number): string {
@@ -500,33 +582,6 @@ export function recordPracticeAttempt(
     throw new Error("submission_id 必须为合法 UUID v4");
   }
 
-  const question = db
-    .prepare(
-      `SELECT q.*, p.pack_version, p.enabled
-       FROM question_items q
-       JOIN content_packs p ON p.pack_id = q.pack_id
-       WHERE q.question_id = ?`,
-    )
-    .get(input.question_id) as
-    | (Record<string, unknown> & {
-        pack_id: string;
-        pack_version: string;
-        family_id: string;
-        concept_id: string;
-        question_version: string;
-        role: string;
-        enabled: number;
-      })
-    | undefined;
-
-  if (!question) {
-    throw new Error(`未找到题目: ${input.question_id}`);
-  }
-
-  if (!isQuestionVisibleToUser(db, input.question_id, input.user_alias, input.submitted_at)) {
-    throw new Error("该密封复测题尚未到达开放窗口，禁止提前查看或提交");
-  }
-
   const normalizedPayload = JSON.stringify({
     question_id: input.question_id,
     attempt_role: input.attempt_role,
@@ -551,16 +606,50 @@ export function recordPracticeAttempt(
         }
       | undefined;
 
-    if (existing) {
-      if (existing.content_sha256 === contentHash) {
-        return {
-          attempt_id: existing.attempt_id,
-          idempotent: true,
-          is_effective_independent: Boolean(existing.is_effective_independent),
-          attempt_role: existing.attempt_role,
-          parent_attempt_id: existing.parent_attempt_id,
-        };
+    if (existing?.content_sha256 === contentHash) {
+      return {
+        attempt_id: existing.attempt_id,
+        idempotent: true,
+        is_effective_independent: Boolean(existing.is_effective_independent),
+        attempt_role: existing.attempt_role,
+        parent_attempt_id: existing.parent_attempt_id,
+      };
+    }
+
+    const question = db.prepare(
+      `SELECT q.pack_id, q.family_id, q.concept_id, q.question_version, q.rubric_version,
+              q.status, p.pack_version, p.enabled
+       FROM question_items q JOIN content_packs p ON p.pack_id = q.pack_id
+       WHERE q.question_id = ?`,
+    ).get(input.question_id) as {
+      pack_id: string;
+      family_id: string;
+      concept_id: string;
+      question_version: string;
+      rubric_version: string;
+      status: string;
+      pack_version: string;
+      enabled: number;
+    } | undefined;
+    if (!question) {
+      if (input.question_version !== undefined || input.pack_version !== undefined) {
+        throw new PracticeContentChangedError();
       }
+      throw new Error(`未找到题目: ${input.question_id}`);
+    }
+    if (
+      question.enabled !== 1 || question.status !== "active" ||
+      (input.question_version !== undefined && input.question_version !== question.question_version) ||
+      (input.pack_version !== undefined && input.pack_version !== question.pack_version) ||
+      (input.rubric_version !== undefined && input.rubric_version !== question.rubric_version)
+    ) {
+      throw new PracticeContentChangedError();
+    }
+    if (!isQuestionVisibleToUser(db, input.question_id, input.user_alias, input.submitted_at)) {
+      throw new Error("该密封复测题尚未到达开放窗口，禁止提前查看或提交");
+    }
+
+    if (existing) {
       const conflictId = `conf-${randomUUID()}`;
       db.prepare(
         `INSERT INTO attempt_conflicts (
@@ -681,7 +770,7 @@ export function recordPracticeAttempt(
         sched.user_alias !== input.user_alias ||
         (sched.status !== "scheduled" && sched.status !== "dispatched") ||
         Number(sched.window_start_at) > input.submitted_at ||
-        Number(sched.window_end_at) < input.submitted_at ||
+        Number(sched.window_end_at) <= input.submitted_at ||
         sched.concept_id !== question.concept_id ||
         (sched.sealed_question_id && sched.sealed_question_id !== input.question_id)
       ) {
@@ -703,7 +792,7 @@ export function recordPracticeAttempt(
     };
   });
 
-  const outcome = tx();
+  const outcome = tx.immediate();
   if ("conflictError" in outcome && outcome.conflictError) {
     throw outcome.conflictError;
   }

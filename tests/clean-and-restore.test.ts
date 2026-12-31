@@ -97,7 +97,8 @@ test("V2.5 Section 2.3 reverse test 3: delete note then import earlier backup me
     assert.equal(preview.staleBackupWarning, true);
     assert.equal(preview.filteredByTombstone.length, 1);
     assert.equal(preview.filteredByTombstone[0].entity_id, "n-2");
-    assert.equal(preview.restorableCounts.notes, 1);
+    assert.equal(preview.restorableCounts.notes, 0);
+    assert.equal(preview.notesPreview.find((note) => note.note_id === "n-1")?.alreadyPresent, true);
 
     // Apply restore -> n-2 MUST NOT be resurrected
     const applied = applyRestoreBundle(db, olderBackup, { userAlias: "u1" });

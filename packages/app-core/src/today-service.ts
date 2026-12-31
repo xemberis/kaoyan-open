@@ -69,7 +69,12 @@ export function getTodaySnapshot(db: Database.Database, userAlias = DEFAULT_USER
     .all(userAlias) as Array<Record<string, unknown>>;
 
   const ledgerRows = db
-    .prepare("SELECT * FROM mastery_ledger WHERE user_alias = ?")
+    .prepare(
+      `SELECT l.* FROM mastery_ledger l
+       JOIN concepts c ON c.concept_id = l.concept_id
+       JOIN content_packs p ON p.pack_id = c.pack_id
+       WHERE l.user_alias = ? AND p.enabled = 1`,
+    )
     .all(userAlias) as Array<Record<string, unknown>>;
   const ledgerByPoint = new Map<string, Record<string, unknown>>();
   for (const l of ledgerRows) {
@@ -268,13 +273,24 @@ export function getTodaySnapshot(db: Database.Database, userAlias = DEFAULT_USER
   };
 }
 
+type DeloadAction = "pause_new" | "resume_new" | "top_two" | "reschedule" | "undo_reschedule";
+
 export function executeDeloadAction(
   db: Database.Database,
-  action: "pause_new" | "resume_new" | "top_two" | "reschedule" | "undo_reschedule",
+  action: DeloadAction,
   userAlias = DEFAULT_USER_ALIAS,
+) {
+  return db.transaction(() => applyDeloadAction(db, action, userAlias)).immediate();
+}
+
+function applyDeloadAction(
+  db: Database.Database,
+  action: DeloadAction,
+  userAlias: string,
 ) {
   const settings = getAppSettings(db);
   const clock = getEffectiveNow(db);
+  const previousSnapshot = settings.deload_undo_snapshot;
 
   if (action === "pause_new") {
     const updated = updateAppSettings(db, { pause_new_questions: true });
@@ -290,7 +306,7 @@ export function executeDeloadAction(
   }
 
   if (action === "top_two") {
-    const snapshot: DeloadUndoSnapshot = {
+    const snapshot: DeloadUndoSnapshot = previousSnapshot ?? {
       created_at: clock.now,
       prev_pause_new_questions: settings.pause_new_questions,
       prev_deload_max_items: settings.deload_max_items,
@@ -304,13 +320,25 @@ export function executeDeloadAction(
   }
 
   if (action === "reschedule") {
+    if (previousSnapshot?.rescheduled || previousSnapshot?.schedule_due_dates?.length) {
+      return {
+        ok: true,
+        action,
+        rescheduledCount: 0,
+        message: "当前重排已生效，仍可撤销。",
+        settings,
+      };
+    }
     const activeSchedules = db
       .prepare(
-        `SELECT schedule_id, due_at, sources_json
-         FROM retest_schedules
-         WHERE user_alias = ? AND status IN ('scheduled', 'dispatched')`,
+        `SELECT s.schedule_id, s.due_at, s.sources_json
+         FROM retest_schedules s
+         JOIN concepts c ON c.concept_id = s.concept_id
+         JOIN content_packs p ON p.pack_id = c.pack_id
+         WHERE s.user_alias = ? AND s.status IN ('scheduled', 'dispatched')
+           AND p.enabled = 1 AND s.due_at <= ?`,
       )
-      .all(userAlias) as Array<{
+      .all(userAlias, clock.now) as Array<{
       schedule_id: string;
       due_at: number;
       sources_json: string;
@@ -334,24 +362,19 @@ export function executeDeloadAction(
     );
 
     const snapshot: DeloadUndoSnapshot = {
-      created_at: clock.now,
-      prev_pause_new_questions: settings.pause_new_questions,
-      prev_deload_max_items: settings.deload_max_items,
-      schedule_due_dates: adjustments.map((a) => ({
-        schedule_id: a.schedule_id,
-        old_due_at: a.old_due_at,
-      })),
+      created_at: previousSnapshot?.created_at ?? clock.now,
+      rescheduled: true,
+      prev_pause_new_questions: previousSnapshot?.prev_pause_new_questions ?? settings.pause_new_questions,
+      prev_deload_max_items: previousSnapshot ? previousSnapshot.prev_deload_max_items : settings.deload_max_items,
+      schedule_due_dates: adjustments,
     };
 
-    const tx = db.transaction(() => {
-      const upd = db.prepare(
-        "UPDATE retest_schedules SET due_at = ?, updated_at = ? WHERE schedule_id = ?",
-      );
-      for (const a of adjustments) {
-        upd.run(a.new_due_at, clock.now, a.schedule_id);
-      }
-    });
-    tx();
+    const upd = db.prepare(
+      "UPDATE retest_schedules SET due_at = ?, updated_at = ? WHERE schedule_id = ?",
+    );
+    for (const a of adjustments) {
+      upd.run(a.new_due_at, clock.now, a.schedule_id);
+    }
 
     const updated = updateAppSettings(db, {
       pause_new_questions: true,
@@ -372,20 +395,26 @@ export function executeDeloadAction(
   }
 
   // undo_reschedule
-  const snap = settings.deload_undo_snapshot;
+  const snap = previousSnapshot;
   if (!snap) {
     return { ok: false, action, message: "当前没有可撤销的重排记录。", settings };
   }
 
-  const tx = db.transaction(() => {
-    const upd = db.prepare(
-      "UPDATE retest_schedules SET due_at = ?, updated_at = ? WHERE schedule_id = ?",
-    );
-    for (const item of snap.schedule_due_dates ?? []) {
-      upd.run(item.old_due_at, clock.now, item.schedule_id);
-    }
-  });
-  tx();
+  const restoreDueDate = db.prepare(
+    `UPDATE retest_schedules SET due_at = ?, updated_at = ?
+     WHERE schedule_id = ? AND user_alias = ? AND status IN ('scheduled', 'dispatched')
+       AND (? IS NULL OR due_at = ?)
+       AND NOT EXISTS (
+         SELECT 1 FROM json_each(sources_json) WHERE value = 'evidence_retest'
+       )`,
+  );
+  let restoredCount = 0;
+  for (const item of snap.schedule_due_dates ?? []) {
+    const newDueAt = item.new_due_at ?? null;
+    restoredCount += restoreDueDate.run(
+      item.old_due_at, clock.now, item.schedule_id, userAlias, newDueAt, newDueAt,
+    ).changes;
+  }
 
   const updated = updateAppSettings(db, {
     pause_new_questions: snap.prev_pause_new_questions,
@@ -396,7 +425,7 @@ export function executeDeloadAction(
   return {
     ok: true,
     action,
-    restoredCount: snap.schedule_due_dates?.length ?? 0,
+    restoredCount,
     message: "已撤销重排，恢复原有任务安排。",
     settings: updated,
   };

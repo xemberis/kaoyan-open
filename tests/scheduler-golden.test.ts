@@ -434,3 +434,28 @@ test("Exam Ramp-Up, Easy Days, non-sealed load balancing, and deloadMode top_two
   });
   assert.equal(freshDay0.deloadRecommended, false);
 });
+
+test("load balancing uses calendar days across the spring clock change", () => {
+  const originalTimezone = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    const saturdayNight = new Date(2028, 2, 11, 23, 30);
+    const sundayNight = new Date(2028, 2, 12, 23, 30);
+    const mondayNight = new Date(2028, 2, 13, 23, 30);
+    assert.equal(sundayNight.getTime() - saturdayNight.getTime(), 23 * 3_600_000);
+    const balanced = planNonSealedLoadBalance(
+      ["first", "second"].map((schedule_id) => ({
+        schedule_id, due_at: saturdayNight.getTime(),
+        estimated_minutes: 6, is_sealed_evidence: false,
+      })),
+      saturdayNight.getTime(),
+      [0],
+      18,
+    );
+    assert.deepEqual(balanced.map((task) => task.new_due_at),
+      [sundayNight.getTime(), mondayNight.getTime()]);
+  } finally {
+    if (originalTimezone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalTimezone;
+  }
+});

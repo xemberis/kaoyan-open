@@ -23,9 +23,10 @@ export const DEFAULT_USER_ALIAS = "local-learner";
 
 export interface DeloadUndoSnapshot {
   created_at: number;
+  rescheduled?: true;
   prev_pause_new_questions: boolean;
   prev_deload_max_items: number | null;
-  schedule_due_dates: Array<{ schedule_id: string; old_due_at: number }>;
+  schedule_due_dates: Array<{ schedule_id: string; old_due_at: number; new_due_at?: number }>;
 }
 
 export interface AppRuntimeSettings {
@@ -165,7 +166,7 @@ export function getDb(): Database.Database {
   }
 
   if (hasNewDiskPack && fs.existsSync(packsDir)) {
-    const imported = scanAndImportContentPacks(db, packsDir);
+    const imported = scanAndImportContentPacks(db, packsDir, { onlyNew: true });
     const importedOfficial = imported.imported.some((p) => !p.packId.startsWith("demo-"));
     const hadOnlyObsoleteDemo =
       existingPacks.length > 0 &&

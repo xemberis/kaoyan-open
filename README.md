@@ -5,7 +5,7 @@
 ## 一键打开（Windows / macOS / Linux）
 
 - **Windows**：双击 `start.bat` 自动在 `http://127.0.0.1:3120` 启动本地生产服务并打开浏览器；运行 `stop.bat`（核验 `logs/server.pid`）安全停服。
-- **macOS / Linux**：运行 `./start.sh` 启动服务，运行 `./stop.sh` 停止服务。
+- **macOS / Linux**：在项目目录运行 `bash start.sh` 启动服务，运行 `bash stop.sh` 停止服务。
 - 支持通过浏览器地址栏一键安装为桌面应用（Web App Manifest）。
 
 ## 五包清洁架构与内容包（V2.5 M1 完整开源信度版 · v0.1.x）
@@ -26,6 +26,8 @@
 2. 运行 `npm.cmd run checksums`（macOS/Linux 运行 `npm run checksums`）同步真实计数与 SHA-256。
 3. 在「全局工具 → 内容包管理」点击 **扫描内容包目录**（或上传 `.json` 并先查看勘误升级差异预览）。
 
+题包校验包含标准及自定义清单字段。若自制扩展包因旧工具遗漏字段而校验失败，请先核对原件与扩展字段，再在自己的制作副本上重新运行校验生成命令。
+
 ## Windows 绿色免安装便携包（零 Node 安装门槛）
 
 ```powershell
@@ -34,6 +36,12 @@ npm.cmd run test:portable
 ```
 
 构建产物输出至 `dist-portable/kaoyan-open-portable-win64/`（传 `--zip` 可同步打包 `.zip`），内置与原生 SQLite ABI 严格匹配的 `runtime/node.exe`、独立生产服务、`content-packs/`、`start.bat`、`stop.bat` 与 `self-check.bat` 一键离线自检。解压后双击 `start.bat` 即可零安装运行，所有用户数据保存在便携包目录内的 `data-local/`。
+
+打包会先核对独立服务的构建号和前端静态资源，在同一输出目录的暂存区完成文件和校验清单，再替换成品。启用 `--zip` 时，压缩成功后才替换目录与 ZIP。已有输出含学习数据或日志时，先把该目录完整移到另一处保留，再重新打包。打包器会拒绝指向复制范围之外或私有文件的链接。
+
+在首次打开便携包前运行 `npm.cmd run test:portable`。检查要求便携清单、包内构建号和当前源码构建输出相符，并在系统临时目录中新建副本测试。如果输出已有学习数据、日志或来自其他构建，请保留原包并重新打包。
+
+便携包的 `self-check.bat` 会核对 `PORTABLE_SHA256SUMS.txt` 中列出的运行文件和发布资料，包括构建号、前端与服务端分块、SQLite 原生模块。若报告文件缺失或校验不一致，请重新解压完整便携包。
 
 ## 独立干净复现与验收命令
 

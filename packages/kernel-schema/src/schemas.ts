@@ -100,6 +100,9 @@ export const SettingsPatchSchema = z
 
 export const PracticeAttemptInputSchema = z.object({
   question_id: z.string().min(1).max(120),
+  question_version: z.string().min(1).max(120).optional(),
+  pack_version: z.string().min(1).max(120).optional(),
+  rubric_version: z.string().min(1).max(120).optional(),
   attempt_role: z.enum(["initial", "retest", "assisted_append", "mock_exam"]).optional(),
   input_mode: z.enum(["full_text", "outline", "paper_self_check"]).optional(),
   answer_text: z.string().max(20000),
@@ -191,6 +194,10 @@ export const QrResolveInputSchema = z.object({
 
 export const QrSelfCheckInputSchema = z.object({
   question_id: z.string().min(1).max(120),
+  question_version: z.string().min(1).max(120).optional(),
+  pack_version: z.string().min(1).max(120).optional(),
+  rubric_version: z.string().min(1).max(120).optional(),
+  submission_id: z.string().uuid().optional(),
   answer_summary: z.string().max(4000).optional(),
   points: z
     .array(
@@ -276,6 +283,9 @@ export const NoteGenerateInputSchema = z.object({
 export const VocabReviewInputSchema = z.object({
   word_id: z.string().min(1).max(80),
   rating: z.enum(["again", "hard", "good", "easy"]),
+  pack_id: z.string().min(1).max(120).optional(),
+  pack_version: z.string().min(1).max(80).optional(),
+  pack_checksum: z.string().regex(/^[0-9a-f]{64}$/).optional(),
 });
 
 export const VocabPackActionInputSchema = z.object({

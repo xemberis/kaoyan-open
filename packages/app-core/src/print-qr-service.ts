@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import {
   listInstalledPacks,
   listVisibleQuestions,
+  PracticeContentChangedError,
   type ErrorTag,
 } from "@kaoyan-open/kernel-schema";
 import {
@@ -18,10 +19,11 @@ import {
   resolveQrLocally,
   type LocalQuestionIndexItem,
 } from "@kaoyan-open/print-qr";
-import type { PointVerdict } from "@kaoyan-open/scheduler-engine";
+import { resolveLatestJudgments, type PointVerdict } from "@kaoyan-open/scheduler-engine";
 import {
   DEFAULT_USER_ALIAS,
   getEffectiveNow,
+  loadEvidenceRecords,
 } from "./runtime";
 import { submitPracticeAttempt, submitPracticeJudgment } from "./practice-service";
 
@@ -82,19 +84,24 @@ export function getPrintBundle(
     );
     visible = visible.filter((q) => unrecoveredConceptIds.has(q.concept_id));
   } else if (options.filter === "error_tag" && options.errorTag) {
+    const { judgments } = loadEvidenceRecords(db, userAlias);
+    const latestIds = new Set([...resolveLatestJudgments(judgments).values()].map((judgment) => judgment.judgment_id));
     const taggedQuestionIds = new Set(
       (
         db
           .prepare(
-            `SELECT DISTINCT a.question_id
+            `SELECT j.judgment_id, a.pack_id, a.question_id
              FROM point_judgments j
              JOIN practice_attempts a ON a.attempt_id = j.attempt_id
-             WHERE a.user_alias = ? AND j.error_tag = ?`,
+             JOIN content_packs p ON p.pack_id = a.pack_id AND p.pack_version = a.pack_version
+             JOIN question_items q ON q.pack_id = a.pack_id AND q.question_id = a.question_id
+                                   AND q.question_version = a.question_version
+             WHERE a.user_alias = ? AND j.error_tag = ? AND j.verdict IN ('missed', 'pending')`,
           )
-          .all(userAlias, options.errorTag) as Array<{ question_id: string }>
-      ).map((r) => r.question_id),
+          .all(userAlias, options.errorTag) as Array<{ judgment_id: string; pack_id: string; question_id: string }>
+      ).filter((row) => latestIds.has(row.judgment_id)).map((row) => `${row.pack_id}::${row.question_id}`),
     );
-    visible = visible.filter((q) => taggedQuestionIds.has(q.question_id));
+    visible = visible.filter((q) => taggedQuestionIds.has(`${q.pack_id}::${q.question_id}`));
   }
 
   if (options.maxMinutes && options.maxMinutes > 0) {
@@ -201,26 +208,19 @@ export function getPrintBundle(
     };
   });
 
-  // Single unified Batch QR code for the entire booklet:
-  // v1 KYOPEN1B for single-pack booklets, v2 KYOPEN2B for multi-pack booklets!
+  // KYOPEN2B reads each group in full. Print that same order after choosing the questions.
+  const grouped = new Map<string, typeof items>();
+  for (const item of items) {
+    const group = grouped.get(item.pack_id);
+    if (group) group.push(item);
+    else grouped.set(item.pack_id, [item]);
+  }
+  const groups = [...grouped.values()];
   let batchQrPayload: string | null = null;
   let batchQrSvg: string | null = null;
-  let batchQrMultiPack = false;
+  const batchQrMultiPack = groups.length > 1;
   if (items.length > 0) {
-    const grouped = new Map<string, { packId: string; packVersion: string; questionIds: string[] }>();
-    for (const it of items) {
-      const existing = grouped.get(it.pack_id);
-      if (existing) {
-        existing.questionIds.push(it.question_id);
-      } else {
-        grouped.set(it.pack_id, {
-          packId: it.pack_id,
-          packVersion: it.pack_version,
-          questionIds: [it.question_id],
-        });
-      }
-    }
-    if (grouped.size === 1) {
+    if (!batchQrMultiPack) {
       const first = items[0];
       batchQrPayload = encodeBatchQrPayload({
         v: 1,
@@ -230,10 +230,13 @@ export function getPrintBundle(
         questionIds: items.map((it) => it.question_id),
       });
     } else {
-      batchQrMultiPack = true;
       batchQrPayload = encodeMultiPackBatchQrPayload({
         v: 2,
-        groups: [...grouped.values()],
+        groups: groups.map((group) => ({
+          packId: group[0].pack_id,
+          packVersion: group[0].pack_version,
+          questionIds: group.map((item) => item.question_id),
+        })),
       });
     }
     try {
@@ -258,7 +261,7 @@ export function getPrintBundle(
     batchQrSvg,
     batchQrMultiPack,
     availablePacks,
-    items,
+    items: groups.flat(),
   };
 }
 
@@ -344,7 +347,7 @@ export function resolveQrPayload(
 
   const rawQuestions = db
     .prepare(
-      `SELECT q.pack_id, p.pack_version, q.question_id, q.rubric_version,
+      `SELECT q.pack_id, p.pack_version, q.question_id, q.question_version, q.rubric_version,
               q.role, q.stem, q.reference_answer
        FROM question_items q
        JOIN content_packs p ON p.pack_id = q.pack_id
@@ -369,14 +372,18 @@ export function resolveQrPayload(
       pack_id: q.pack_id,
       pack_version: q.pack_version,
       question_id: q.question_id,
+      rubric_version: q.rubric_version,
       stem_preview: q.stem.slice(0, 60),
     }));
+  const questionVersions = new Map(rawQuestions.map((row) => [
+    String(row.question_id), String(row.question_version),
+  ]));
 
   // Support unified Batch QR (KYOPEN1B|... & KYOPEN2B|...) alongside single-question QR (KYOPEN1|...)
   if (decodeBatchQrPayload(payload ?? "") || decodeMultiPackBatchQrPayload(payload ?? "")) {
     const batchRes = resolveBatchQrLocally(payload ?? "", packs, index);
     const batchItems = batchRes.questions.map((q) => ({
-      question: q,
+      question: { ...q, question_version: questionVersions.get(q.question_id) },
       rubrics: db
         .prepare(
           "SELECT stable_point_id, title, rule_text, evidence_locator FROM rubric_points WHERE question_id = ? ORDER BY order_index ASC",
@@ -397,6 +404,9 @@ export function resolveQrPayload(
   }
 
   const result = resolveQrLocally(payload ?? "", packs, index);
+  const question = result.question
+    ? { ...result.question, question_version: questionVersions.get(result.question.question_id) }
+    : null;
 
   const rubrics =
     result.status === "resolved" && result.question
@@ -410,10 +420,11 @@ export function resolveQrPayload(
   return {
     mode: "single" as const,
     ...result,
+    question,
     rubrics,
     batchItems:
-      result.status === "resolved" && result.question
-        ? [{ question: result.question, rubrics }]
+      result.status === "resolved" && question
+        ? [{ question, rubrics }]
         : [],
     fallbackQuestions,
   };
@@ -423,6 +434,10 @@ export function submitQrPaperSelfCheck(
   db: Database.Database,
   input: {
     question_id: string;
+    question_version?: string;
+    pack_version?: string;
+    rubric_version?: string;
+    submission_id?: string;
     answer_summary?: string;
     points: Array<{
       stable_point_id: string;
@@ -432,39 +447,50 @@ export function submitQrPaperSelfCheck(
   },
   userAlias = DEFAULT_USER_ALIAS,
 ) {
-  const attempt = submitPracticeAttempt(
-    db,
-    {
+  const pointIds = new Set(input.points.map((point) => point.stable_point_id));
+  if (!pointIds.size || pointIds.size !== input.points.length) {
+    throw new Error("纸笔自核需提供采分点，同一采分点只能提交一次。");
+  }
+  return db.transaction(() => {
+    const attempt = submitPracticeAttempt(db, {
       question_id: input.question_id,
+      question_version: input.question_version,
+      pack_version: input.pack_version,
+      rubric_version: input.rubric_version,
       attempt_role: "initial",
       input_mode: "paper_self_check",
       answer_text: input.answer_summary?.trim() || "纸笔默写扫码自核记录",
-      submission_id: randomUUID(),
+      submission_id: input.submission_id ?? randomUUID(),
       status: "submitted",
-    },
-    userAlias,
-  );
+    }, userAlias);
+    if (attempt.idempotent) {
+      const saved = db.prepare(
+        `SELECT stable_point_id, verdict, error_tag FROM point_judgments
+         WHERE attempt_id = ? AND judge_source = 'self_eval' AND revision_type = 'initial'`,
+      ).all(attempt.attempt_id) as Array<{ stable_point_id: string; verdict: string; error_tag: string | null }>;
+      const savedPoints = new Map(saved.map((point) => [point.stable_point_id, point]));
+      if (savedPoints.size !== pointIds.size || input.points.some((point) => {
+        const previous = savedPoints.get(point.stable_point_id);
+        return !previous || previous.verdict !== point.verdict ||
+          previous.error_tag !== (point.error_tag ?? null);
+      })) {
+        throw new PracticeContentChangedError("这个提交号已用于不同的纸笔核对记录，请开始新一轮核对。");
+      }
+      return { ...attempt, judgment: null };
+    }
 
-  const judgment = submitPracticeJudgment(
-    db,
-    {
+    const currentPointIds = new Set(db.prepare(
+      "SELECT stable_point_id FROM rubric_points WHERE question_id = ?",
+    ).pluck().all(input.question_id));
+    if (input.points.some((point) => !currentPointIds.has(point.stable_point_id))) {
+      throw new Error("采分点与当前题目不匹配，请重新定位题目后核对。");
+    }
+    const judgment = submitPracticeJudgment(db, {
       attempt_id: attempt.attempt_id,
       judge_source: "self_eval",
       force_counts_only: true,
-      points: input.points.map((p) => ({
-        stable_point_id: p.stable_point_id,
-        verdict: p.verdict,
-        error_tag: p.error_tag ?? null,
-        reason_note: "纸笔扫码自核",
-      })),
-    },
-    userAlias,
-  );
-
-  return {
-    ok: true,
-    attempt_id: attempt.attempt_id,
-    is_effective_independent: attempt.is_effective_independent,
-    judgment,
-  };
+      points: input.points.map((point) => ({ ...point, reason_note: "纸笔扫码自核" })),
+    }, userAlias);
+    return { ...attempt, judgment };
+  }).immediate();
 }
